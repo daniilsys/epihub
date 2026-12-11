@@ -168,13 +168,12 @@ if (!fs.existsSync(file)) { writeNew(file); console.log(`Configuration créée :
 else if (fs.readFileSync(file, 'utf8') === content) console.log(`Configuration inchangée : ${file}`);
 else { const next = file + '.new'; if (!fs.existsSync(next)) writeNew(next); else if (fs.readFileSync(next, 'utf8') !== content) throw new Error(`Le fichier ${next} existe déjà et diffère ; il n'a pas été écrasé.`); console.log(`Configuration existante conservée ; proposition : ${next}`); }
 NODE
+# printf %q escapes the paths so the printed commands can be pasted as is.
 echo 'Connexions à effectuer vous-même :'
-selected epiplan && echo '- epiplan : lancez epiplan login.'
-selected my-epitech-mcp && echo "- my-epitech-mcp : lancez cd \"$MY\" && node src/cli.ts login --browser (navigateur Microsoft, cochez \"rester connecté\")."
-selected crousandgo-mcp && echo "- Crous : remplissez ~/.config/crousandgo/.env puis lancez \"$CROUS/.venv/bin/crousandgo\" login."
-cat <<'INSTRUCTIONS'
-- Teams : définissez TEAMS_EXPECTED_ACCOUNT et TEAMS_EXPECTED_TENANT_ID dans votre environnement ; TEAMS_ACCOUNT_MRI est facultative.
-- Coding style : epihub ask expliquera quoi installer.
-Diagnostic : un code non nul peut signaler un connecteur encore non configuré et ne fait pas échouer l'installation.
-INSTRUCTIONS
+selected epiplan && printf -- '- epiplan : lancez %q login.\n' "$EPIPLAN/bin/epiplan"
+selected my-epitech-mcp && printf -- '- my-epitech-mcp : lancez cd %q && node src/cli.ts login --browser (navigateur Microsoft, cochez "rester connecté").\n' "$MY"
+selected crousandgo-mcp && printf -- '- Crous : remplissez ~/.config/crousandgo/.env puis lancez %q login.\n' "$CROUS/.venv/bin/crousandgo"
+selected teams && echo '- Teams : définissez TEAMS_EXPECTED_ACCOUNT et TEAMS_EXPECTED_TENANT_ID dans votre environnement ; TEAMS_ACCOUNT_MRI est facultative.'
+selected style && echo '- Coding style : epihub ask expliquera quoi installer.'
+echo "Diagnostic : un code non nul peut signaler un connecteur encore non configuré et ne fait pas échouer l'installation."
 (cd "$ROOT" && npx epihub doctor) || echo 'Diagnostic incomplet : vérifiez les connexions ci-dessus.'

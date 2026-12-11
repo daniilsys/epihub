@@ -1,7 +1,10 @@
 /**
- * Pure business logic for Teams chatsvc: JWT claim verification, unread detection,
- * DM/channel classification, HTML cleaning, and tool payload formatting.
+ * Pure business logic for Teams chatsvc: JWT claim verification, zod response validation,
+ * unread detection, DM/channel classification, HTML cleaning, and tool payload formatting.
  */
+
+import { z } from "zod";
+import { TeamsConnectorError } from "./token.ts";
 
 export interface RawMessage {
   id?: string;
@@ -48,7 +51,7 @@ export interface MessagesResponse {
 
 export interface TokenIdentity {
   myMri?: string;
-  tenantId?: string;
+  tenantId: string;
 }
 
 export interface FormattedMessage {
@@ -61,7 +64,87 @@ export interface FormattedMessage {
   text: string;
 }
 
-/** Decode a JWT payload in memory without signature verification. */
+const rawMessageSchema = z
+  .object({
+    id: z.string().optional(),
+    messagetype: z.string().optional(),
+    content: z.string().optional(),
+    from: z.string().optional(),
+    imdisplayname: z.string().optional(),
+    composetime: z.string().optional(),
+    originalarrivaltime: z.union([z.string(), z.number()]).optional(),
+  })
+  .passthrough();
+
+const rawConversationSchema = z
+  .object({
+    id: z.string(),
+    type: z.string().optional(),
+    threadProperties: z
+      .object({
+        threadType: z.string().optional(),
+        topic: z.string().optional(),
+        productThreadType: z.string().optional(),
+      })
+      .passthrough()
+      .optional(),
+    properties: z
+      .object({
+        consumptionhorizon: z.string().optional(),
+        lastimreceivedtime: z.union([z.string(), z.number()]).optional(),
+      })
+      .passthrough()
+      .optional(),
+    lastMessage: rawMessageSchema.optional(),
+  })
+  .passthrough();
+
+const conversationsResponseSchema = z
+  .object({
+    conversations: z.array(rawConversationSchema),
+    _metadata: z
+      .object({
+        forwardLink: z.string().optional(),
+        syncState: z.string().optional(),
+      })
+      .passthrough()
+      .optional(),
+  })
+  .passthrough();
+
+const messagesResponseSchema = z
+  .object({
+    messages: z.array(rawMessageSchema),
+    _metadata: z
+      .object({
+        backwardLink: z.string().optional(),
+        syncState: z.string().optional(),
+      })
+      .passthrough()
+      .optional(),
+  })
+  .passthrough();
+
+export function parseConversationsResponse(raw: unknown): ConversationsResponse {
+  const parsed = conversationsResponseSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new TeamsConnectorError("Réponse chatsvc invalide (conversations attendues).");
+  }
+  return parsed.data as ConversationsResponse;
+}
+
+export function parseMessagesResponse(raw: unknown): MessagesResponse {
+  const parsed = messagesResponseSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new TeamsConnectorError("Réponse chatsvc invalide (messages attendus).");
+  }
+  return parsed.data as MessagesResponse;
+}
+
+/**
+ * Decode a JWT payload in memory.
+ * Signature is intentionally not verified: the token comes from the user's browser session via TokenSource.
+ */
 export function decodeJwtPayload(token: string): Record<string, unknown> | null {
   const parts = token.split(".");
   if (parts.length !== 3 || !parts[1]) return null;
@@ -75,7 +158,8 @@ export function decodeJwtPayload(token: string): Record<string, unknown> | null 
 }
 
 /**
- * Verify that the JWT matches the expected account and tenant and is not expired.
+ * Verify that the JWT matches the expected account (exact case-insensitive `upn` or `preferred_username`)
+ * and required tenant (`tid`), and is not expired.
  * Never reveals the observed account, tenant, or token in error messages.
  */
 export function verifyTokenIdentity(
@@ -85,50 +169,57 @@ export function verifyTokenIdentity(
   nowMs: number,
   fallbackMri?: string,
 ): TokenIdentity {
+  const targetAccount = expectedAccount.trim().toLowerCase();
+  if (!targetAccount) {
+    throw new TeamsConnectorError("Compte Teams requis dans la configuration.");
+  }
+  const targetTenantId = expectedTenantId?.trim().toLowerCase();
+  if (!targetTenantId) {
+    throw new TeamsConnectorError("Tenant Teams requis dans la configuration.");
+  }
+
   const payload = decodeJwtPayload(token);
   if (!payload) {
-    throw new Error("Compte Teams non vérifiable (jeton illisible) : ouvre Teams Web et reconnecte-toi.");
+    throw new TeamsConnectorError(
+      "Compte Teams non vérifiable (jeton illisible) : ouvre Teams Web et reconnecte-toi.",
+    );
   }
 
   const expSec = typeof payload.exp === "number" ? payload.exp : Number(payload.exp);
   if (Number.isFinite(expSec) && expSec > 0 && expSec * 1000 <= nowMs) {
-    throw new Error("Jeton Teams expiré : ouvre Teams Web et reconnecte-toi.");
+    throw new TeamsConnectorError("Jeton Teams expiré : ouvre Teams Web et reconnecte-toi.");
   }
 
-  const tenantId = typeof payload.tid === "string" && payload.tid ? payload.tid : undefined;
-  if (expectedTenantId) {
-    if (!tenantId) {
-      throw new Error("Tenant Teams non vérifiable : ouvre Teams Web sur le compte Epitech et reconnecte-toi.");
-    }
-    if (tenantId.toLowerCase() !== expectedTenantId.toLowerCase()) {
-      throw new Error("Tenant Teams inattendu : ouvre Teams Web sur le compte Epitech et reconnecte-toi.");
-    }
+  const tenantId = typeof payload.tid === "string" && payload.tid.trim() ? payload.tid.trim() : undefined;
+  if (!tenantId) {
+    throw new TeamsConnectorError(
+      "Tenant Teams non vérifiable : ouvre Teams Web sur le compte Epitech et reconnecte-toi.",
+    );
+  }
+  if (tenantId.toLowerCase() !== targetTenantId) {
+    throw new TeamsConnectorError(
+      "Tenant Teams inattendu : ouvre Teams Web sur le compte Epitech et reconnecte-toi.",
+    );
   }
 
-  const accountClaims = [
-    payload.upn,
-    payload.preferred_username,
-    payload.email,
-    payload.unique_name,
-    payload.name,
-  ].filter((v): v is string => typeof v === "string" && v.trim().length > 0);
+  const accountClaims = [payload.upn, payload.preferred_username].filter(
+    (v): v is string => typeof v === "string" && v.trim().length > 0,
+  );
 
   if (accountClaims.length === 0) {
-    throw new Error("Compte Teams non vérifiable : ouvre Teams Web et reconnecte-toi.");
+    throw new TeamsConnectorError("Compte Teams non vérifiable : ouvre Teams Web et reconnecte-toi.");
   }
 
-  const targetAccount = expectedAccount.trim().toLowerCase();
-  const matchesAccount = accountClaims.some((claim) => {
-    const normalized = claim.trim().toLowerCase();
-    return normalized === targetAccount || normalized.includes(targetAccount);
-  });
+  const matchesAccount = accountClaims.some((claim) => claim.trim().toLowerCase() === targetAccount);
   if (!matchesAccount) {
-    throw new Error("Compte Teams inattendu : ouvre Teams Web sur le compte Epitech et reconnecte-toi.");
+    throw new TeamsConnectorError(
+      "Compte Teams inattendu : ouvre Teams Web sur le compte Epitech et reconnecte-toi.",
+    );
   }
 
   const oid = typeof payload.oid === "string" && payload.oid.trim() ? payload.oid.trim() : undefined;
   const myMri = oid ? `8:orgid:${oid}` : fallbackMri;
-  return { myMri, ...(tenantId ? { tenantId } : {}) };
+  return { myMri, tenantId };
 }
 
 /** Parse an ISO date string or numeric epoch timestamp into milliseconds. */
@@ -206,6 +297,12 @@ const HTML_ENTITIES: Record<string, string> = {
   "&apos;": "'",
 };
 
+function safeFromCodePoint(code: number): string {
+  if (!Number.isInteger(code) || code <= 0 || code > 0x10ffff) return "";
+  if (code >= 0xd800 && code <= 0xdfff) return "";
+  return String.fromCodePoint(code);
+}
+
 /** Strip HTML tags/scripts, decode entities, normalize line breaks, and optionally truncate. */
 export function cleanHtml(html: string | undefined, maxLength?: number): string {
   if (!html) return "";
@@ -218,14 +315,8 @@ export function cleanHtml(html: string | undefined, maxLength?: number): string 
 
   text = text
     .replace(/&(?:nbsp|amp|lt|gt|quot|apos|#39);/gi, (m) => HTML_ENTITIES[m.toLowerCase()] ?? m)
-    .replace(/&#(\d+);/g, (_, dec: string) => {
-      const code = Number(dec);
-      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : "";
-    })
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex: string) => {
-      const code = parseInt(hex, 16);
-      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : "";
-    });
+    .replace(/&#(\d+);/g, (_, dec: string) => safeFromCodePoint(Number(dec)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex: string) => safeFromCodePoint(parseInt(hex, 16)));
 
   text = text
     .replace(/\r\n?/g, "\n")

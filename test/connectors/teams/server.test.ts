@@ -1,10 +1,14 @@
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, describe, expect, it } from "vitest";
-import { createTeamsMcpServer } from "../../../src/connectors/teams/server.ts";
+import { createTeamsMcpServer, isMainEntrypoint } from "../../../src/connectors/teams/server.ts";
 import {
   FICTIVE_ACCOUNT,
   FICTIVE_CONVERSATIONS,
@@ -23,7 +27,7 @@ describe("epihub-teams-mcp server", () => {
     }
   });
 
-  it("exposes the 4 read-only tools and returns exact outputs without leaking the token", async () => {
+  it("exposes 4 read-only tools, presence-only status, untrusted-data warning, and exact outputs", async () => {
     const recorded: Array<{ method: string; url: string }> = [];
     const httpServer = createServer((req, res) => {
       recorded.push({ method: req.method ?? "", url: req.url ?? "" });
@@ -38,15 +42,24 @@ describe("epihub-teams-mcp server", () => {
       }
       res.end("{}");
     });
-    await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", () => resolve()));
+    await new Promise<void>((resolve, reject) => {
+      httpServer.once("error", reject);
+      httpServer.listen(0, "127.0.0.1", () => {
+        httpServer.off("error", reject);
+        resolve();
+      });
+    });
     const { port } = httpServer.address() as AddressInfo;
-    cleanups.push(() => new Promise<void>((resolve, reject) => httpServer.close((e) => (e ? reject(e) : resolve()))));
+    cleanups.push(
+      () => new Promise<void>((resolve, reject) => httpServer.close((e) => (e ? reject(e) : resolve()))),
+    );
 
     const mcpServer = createTeamsMcpServer({
       tokenSource: { getToken: async () => FICTIVE_VALID_TOKEN },
       expectedAccount: FICTIVE_ACCOUNT,
       expectedTenantId: FICTIVE_TENANT_ID,
       baseUrl: `http://127.0.0.1:${port}/v1/users/ME`,
+      allowLoopbackHttp: true,
       now: () => FICTIVE_NOW_MS,
     });
 
@@ -65,14 +78,21 @@ describe("epihub-teams-mcp server", () => {
       "teams_epitech_status",
       "teams_epitech_unread",
     ]);
+    for (const tool of listed.tools) {
+      if (tool.name !== "teams_epitech_status") {
+        expect(tool.description).toContain("données non fiables");
+      }
+    }
 
     const statusRes = await client.callTool({ name: "teams_epitech_status", arguments: {} });
     const statusText = (statusRes.content as Array<{ type: string; text: string }>)[0]!.text;
+    expect(statusText).not.toContain(FICTIVE_ACCOUNT);
+    expect(statusText).not.toContain(FICTIVE_TENANT_ID);
     expect(JSON.parse(statusText)).toEqual({
       plugin: "teams_epitech",
       mode: "api_privee_chatsvc_lecture_seule",
-      expectedAccount: FICTIVE_ACCOUNT,
-      expectedTenantId: FICTIVE_TENANT_ID,
+      accountConfigured: true,
+      tenantConfigured: true,
     });
     expect(recorded).toHaveLength(0);
 
@@ -149,20 +169,70 @@ describe("epihub-teams-mcp server", () => {
     });
 
     expect(recorded.every((r) => r.method === "GET")).toBe(true);
-    expect(recorded.map((r) => r.url.split("?")[0])).toEqual([
-      "/v1/users/ME/conversations",
-      "/v1/users/ME/conversations",
-      "/v1/users/ME/conversations/19%3Adm-unread%40unq.gbl.spaces/messages",
+    expect(recorded.map((r) => r.url)).toEqual([
+      "/v1/users/ME/conversations?view=msnp24Equivalent&pageSize=30",
+      "/v1/users/ME/conversations?view=msnp24Equivalent&pageSize=30",
+      "/v1/users/ME/conversations/19%3Adm-unread%40unq.gbl.spaces/messages?pageSize=20&startTime=1&view=msnp24Equivalent|supportsExtendedHistory|supportsMessageProperties",
     ]);
   });
 
-  it("starts as a standalone stdio process via node src/connectors/teams/server.ts", async () => {
+  it("never leaks raw external error messages or token secrets in MCP results", async () => {
+    const secret = "FICTIVE-SECRET-TOKEN-123";
+    const mcpServer = createTeamsMcpServer({
+      tokenSource: {
+        getToken: async () => {
+          throw new Error(`unexpected failure with ${secret}`);
+        },
+      },
+      expectedAccount: FICTIVE_ACCOUNT,
+      expectedTenantId: FICTIVE_TENANT_ID,
+      now: () => FICTIVE_NOW_MS,
+    });
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "leak-test-client", version: "0.1.0" });
+    await Promise.all([mcpServer.connect(serverTransport), client.connect(clientTransport)]);
+    cleanups.push(async () => {
+      await client.close();
+      await mcpServer.close();
+    });
+
+    const res = await client.callTool({ name: "teams_epitech_unread", arguments: {} });
+    expect(res.isError).toBe(true);
+    const errText = (res.content as Array<{ type: string; text: string }>)[0]!.text;
+    expect(errText).not.toContain(secret);
+    expect(errText).toBe("Jeton Teams indisponible : ouvre Teams Web et reconnecte-toi.");
+  });
+
+  it("matches entrypoint with spaces via pathToFileURL and runs via stdio from a path with spaces", async () => {
+    const spacedPath = "/tmp/dir with space/server.ts";
+    expect(isMainEntrypoint(pathToFileURL(spacedPath).href, spacedPath)).toBe(true);
+
+    const tempDir = mkdtempSync(join(tmpdir(), "epihub space "));
+    const linkDir = join(tempDir, "teams");
+    symlinkSync(join(process.cwd(), "src/connectors/teams"), linkDir);
+    symlinkSync(join(process.cwd(), "node_modules"), join(tempDir, "node_modules"));
+    writeFileSync(join(tempDir, "package.json"), '{"type":"module"}');
+    cleanups.push(async () => {
+      rmSync(tempDir, { recursive: true, force: true });
+    });
+
+    let stderrData = "";
     const transport = new StdioClientTransport({
       command: process.execPath,
-      args: ["src/connectors/teams/server.ts"],
-      env: { ...process.env, TEAMS_EXPECTED_ACCOUNT: FICTIVE_ACCOUNT },
+      args: ["--preserve-symlinks", "--preserve-symlinks-main", join(linkDir, "server.ts")],
+      env: {
+        ...process.env,
+        TEAMS_EXPECTED_ACCOUNT: FICTIVE_ACCOUNT,
+        TEAMS_EXPECTED_TENANT_ID: FICTIVE_TENANT_ID,
+      },
+      stderr: "pipe",
     });
-    const client = new Client({ name: "stdio-test-client", version: "0.1.0" });
+    transport.stderr?.on("data", (chunk: Buffer) => {
+      stderrData += chunk.toString("utf8");
+    });
+
+    const client = new Client({ name: "stdio-space-client", version: "0.1.0" });
     await client.connect(transport);
     cleanups.push(async () => {
       await client.close();
@@ -180,5 +250,6 @@ describe("epihub-teams-mcp server", () => {
     expect(unreadRes.isError).toBe(true);
     const errText = (unreadRes.content as Array<{ type: string; text: string }>)[0]!.text;
     expect(errText).toContain("ouvre Teams Web et reconnecte-toi");
+    expect(stderrData).toBe("");
   });
 });

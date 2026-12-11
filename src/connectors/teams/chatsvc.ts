@@ -2,18 +2,22 @@
  * Read-only Teams `chatsvc` HTTP client.
  *
  * - GET requests only (never POST/PUT/DELETE, never marks messages as read).
- * - Injectable base URL (allows official Teams hosts over HTTPS or loopback for tests).
+ * - `redirect: "manual"`: any 3xx response fails without following redirects.
+ * - Official HTTPS hosts only by default; HTTP loopback allowed only when `allowLoopbackHttp` is set in tests.
  * - Verifies JWT account/tenant claims in memory before every HTTP call.
  * - Bounded retries on 401 (1 token re-fetch) and 429 (2 retries with bounded Retry-After).
+ * - Timeout remains active until the response body is fully read; discarded bodies are cancelled.
  */
 
 import {
+  parseConversationsResponse,
+  parseMessagesResponse,
   verifyTokenIdentity,
   type ConversationsResponse,
   type MessagesResponse,
   type TokenIdentity,
 } from "./logic.ts";
-import type { TokenSource } from "./token.ts";
+import { TeamsConnectorError, type TokenSource } from "./token.ts";
 
 export const PRIMARY_CHATSVC_BASE = "https://teams.cloud.microsoft/api/chatsvc/emea/v1/users/ME";
 export const ALT_CHATSVC_BASE = "https://emea.ng.msg.teams.microsoft.com/v1/users/ME";
@@ -26,12 +30,17 @@ const ALLOWED_API_HOSTS = new Set([
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
+export interface ValidateBaseUrlOptions {
+  allowLoopbackHttp?: boolean;
+}
+
 export interface ChatsvcClientOptions {
   tokenSource: TokenSource;
   expectedAccount: string;
   expectedTenantId?: string;
   accountMri?: string;
   baseUrl?: string;
+  allowLoopbackHttp?: boolean;
   fetchImpl?: typeof fetch;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
@@ -58,17 +67,22 @@ const DEFAULT_MAX_401_RETRIES = 1;
 
 const sleepReal = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-export function validateBaseUrl(raw: string): string {
+export function validateBaseUrl(raw: string, opts: ValidateBaseUrlOptions = {}): string {
   let u: URL;
   try {
     u = new URL(raw);
   } catch {
-    throw new Error(`URL chatsvc invalide : ${raw}`);
+    throw new TeamsConnectorError(`URL chatsvc invalide : ${raw}`);
   }
-  const isOfficialHttps = u.protocol === "https:" && ALLOWED_API_HOSTS.has(u.hostname);
-  const isLoopbackHttp = u.protocol === "http:" && LOOPBACK_HOSTS.has(u.hostname);
+  if (u.search !== "" || u.hash !== "") {
+    throw new TeamsConnectorError(`URL chatsvc invalide : ${raw}`);
+  }
+  const isOfficialHttps =
+    u.protocol === "https:" && ALLOWED_API_HOSTS.has(u.hostname) && u.port === "";
+  const isLoopbackHttp =
+    opts.allowLoopbackHttp === true && u.protocol === "http:" && LOOPBACK_HOSTS.has(u.hostname);
   if (!isOfficialHttps && !isLoopbackHttp) {
-    throw new Error(`Hôte chatsvc non autorisé : ${u.hostname}`);
+    throw new TeamsConnectorError(`Hôte chatsvc non autorisé : ${u.hostname}`);
   }
   return raw.replace(/\/+$/, "");
 }
@@ -86,8 +100,14 @@ function parseRetryAfterMs(header: string | null, nowMs: number): number {
   return 1500;
 }
 
+async function discardBody(res: Response): Promise<void> {
+  await res.body?.cancel().catch(() => undefined);
+}
+
 export function createChatsvcClient(options: ChatsvcClientOptions): ChatsvcClient {
-  const baseUrl = validateBaseUrl(options.baseUrl ?? PRIMARY_CHATSVC_BASE);
+  const baseUrl = validateBaseUrl(options.baseUrl ?? PRIMARY_CHATSVC_BASE, {
+    allowLoopbackHttp: options.allowLoopbackHttp,
+  });
   const fetchImpl = options.fetchImpl ?? fetch;
   const sleep = options.sleep ?? sleepReal;
   const now = options.now ?? Date.now;
@@ -97,6 +117,7 @@ export function createChatsvcClient(options: ChatsvcClientOptions): ChatsvcClien
 
   async function getJson<T>(
     path: string,
+    parsePayload: (raw: unknown) => T,
     externalSignal?: AbortSignal,
   ): Promise<{ data: T; identity: TokenIdentity }> {
     let retries401 = 0;
@@ -104,11 +125,18 @@ export function createChatsvcClient(options: ChatsvcClientOptions): ChatsvcClien
 
     while (true) {
       if (externalSignal?.aborted) {
-        throw new Error("Requête Teams annulée.");
+        throw new TeamsConnectorError("Requête Teams annulée.");
       }
 
-      // Fetch and verify token in memory right before each attempt; never log or persist it.
-      const token = await options.tokenSource.getToken();
+      let token: string;
+      try {
+        // Fetch and verify token in memory right before each attempt; never log or persist it.
+        token = await options.tokenSource.getToken();
+      } catch (err) {
+        if (err instanceof TeamsConnectorError) throw err;
+        throw new TeamsConnectorError("Jeton Teams indisponible : ouvre Teams Web et reconnecte-toi.");
+      }
+
       const identity = verifyTokenIdentity(
         token,
         options.expectedAccount,
@@ -125,43 +153,80 @@ export function createChatsvcClient(options: ChatsvcClientOptions): ChatsvcClien
 
       let res: Response;
       try {
-        res = await fetchImpl(url, {
-          method: "GET",
-          headers: {
-            Authorization: `Bearer ${token}`,
-            Accept: "application/json",
-          },
-          signal: ac.signal,
-        });
+        try {
+          res = await fetchImpl(url, {
+            method: "GET",
+            headers: {
+              Authorization: `Bearer ${token}`,
+              Accept: "application/json",
+            },
+            redirect: "manual",
+            signal: ac.signal,
+          });
+        } catch (err) {
+          if (err instanceof TeamsConnectorError) throw err;
+          if (externalSignal?.aborted) {
+            throw new TeamsConnectorError("Requête Teams annulée.");
+          }
+          throw new TeamsConnectorError("Erreur réseau lors de la communication avec Teams.");
+        }
+
+        if (res.status >= 300 && res.status < 400) {
+          await discardBody(res);
+          throw new TeamsConnectorError(`Redirection chatsvc refusée (${res.status}).`);
+        }
+
+        if (res.status === 401) {
+          await discardBody(res);
+          if (retries401 < max401) {
+            retries401 += 1;
+            continue;
+          }
+          throw new TeamsConnectorError(
+            "Session Teams expirée ou refusée (401) : ouvre Teams Web et reconnecte-toi.",
+          );
+        }
+
+        if (res.status === 429) {
+          await discardBody(res);
+          if (retries429 < max429) {
+            retries429 += 1;
+            const waitMs = parseRetryAfterMs(res.headers.get("retry-after"), now());
+            await sleep(waitMs);
+            continue;
+          }
+          throw new TeamsConnectorError(
+            "Limite de requêtes Teams atteinte (429) : réessaie dans quelques instants.",
+          );
+        }
+
+        if (!res.ok) {
+          await discardBody(res);
+          throw new TeamsConnectorError(`Erreur API Teams chatsvc (${res.status}).`);
+        }
+
+        let bodyText: string;
+        try {
+          bodyText = await res.text();
+        } catch {
+          if (externalSignal?.aborted) {
+            throw new TeamsConnectorError("Requête Teams annulée.");
+          }
+          throw new TeamsConnectorError("Erreur réseau lors de la communication avec Teams.");
+        }
+
+        let rawJson: unknown;
+        try {
+          rawJson = JSON.parse(bodyText);
+        } catch {
+          throw new TeamsConnectorError("Réponse invalide de l'API Teams.");
+        }
+
+        return { data: parsePayload(rawJson), identity };
       } finally {
         clearTimeout(timer);
         externalSignal?.removeEventListener("abort", onAbort);
       }
-
-      if (res.status === 401) {
-        if (retries401 < max401) {
-          retries401 += 1;
-          continue;
-        }
-        throw new Error("Session Teams expirée ou refusée (401) : ouvre Teams Web et reconnecte-toi.");
-      }
-
-      if (res.status === 429) {
-        if (retries429 < max429) {
-          retries429 += 1;
-          const waitMs = parseRetryAfterMs(res.headers.get("retry-after"), now());
-          await sleep(waitMs);
-          continue;
-        }
-        throw new Error("Limite de requêtes Teams atteinte (429) : réessaie dans quelques instants.");
-      }
-
-      if (!res.ok) {
-        throw new Error(`Erreur API Teams chatsvc (${res.status}).`);
-      }
-
-      const data = (await res.json()) as T;
-      return { data, identity };
     }
   }
 
@@ -170,17 +235,19 @@ export function createChatsvcClient(options: ChatsvcClientOptions): ChatsvcClien
       const clamped = Math.min(Math.max(Math.trunc(pageSize), 1), 100);
       return getJson<ConversationsResponse>(
         `/conversations?view=msnp24Equivalent&pageSize=${clamped}`,
+        parseConversationsResponse,
         signal,
       );
     },
     getMessages(chatId: string, limit = 20, signal) {
       if (!chatId || !chatId.trim()) {
-        throw new Error("chat_id requis.");
+        throw new TeamsConnectorError("chat_id requis.");
       }
       const clamped = Math.min(Math.max(Math.trunc(limit), 1), 100);
       const encodedId = encodeURIComponent(chatId);
       return getJson<MessagesResponse>(
         `/conversations/${encodedId}/messages?pageSize=${clamped}&startTime=1&view=msnp24Equivalent|supportsExtendedHistory|supportsMessageProperties`,
+        parseMessagesResponse,
         signal,
       );
     },

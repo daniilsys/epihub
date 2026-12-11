@@ -1,7 +1,7 @@
 import { test, expect } from 'vitest';
 import { mkdtempSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, resolve, relative } from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 test('dry run describes installation without writing to HOME', () => {
@@ -13,7 +13,7 @@ test('dry run describes installation without writing to HOME', () => {
   expect(existsSync(join(home, 'data'))).toBe(false);
 });
 
-import { chmodSync, mkdirSync, readFileSync, writeFileSync, readdirSync, symlinkSync, realpathSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, writeFileSync, readdirSync, symlinkSync, realpathSync, statSync, unlinkSync } from 'node:fs';
 import { loadConfig } from '../../src/config.ts';
 
 function command(cmd: string, args: string[], cwd: string) {
@@ -36,10 +36,12 @@ function fixture() {
     command('git', ['init', '-q'], dir);
     command('git', ['config', 'user.email', 'fixture@example.invalid'], dir);
     command('git', ['config', 'user.name', 'Fixture'], dir);
-    writeFileSync(join(dir, 'install.sh'), '#!/bin/sh\necho installed > marker\n'); chmodSync(join(dir, 'install.sh'), 0o755);
-    command('git', ['add', 'install.sh'], dir);
+    mkdirSync(join(dir, 'src')); writeFileSync(join(dir, 'src/server.ts'), '// fixture\n'); writeFileSync(join(dir, 'server.py'), '# fixture\n');
+    writeFileSync(join(dir, 'install.sh'), '#!/bin/sh\nif [ -f "$HOME/fail-once" ]; then rm "$HOME/fail-once"; exit 1; fi\nmkdir -p .venv/bin\ntouch .venv/bin/python .venv/bin/crousandgo-mcp\necho installed > marker\n'); chmodSync(join(dir, 'install.sh'), 0o755);
+    command('git', ['add', '.'], dir);
     command('git', ['commit', '-qm', 'fixture'], dir);
     const hash = command('git', ['rev-parse', 'HEAD'], dir);
+    writeFileSync(join(dir, 'later'), 'newer'); command('git', ['add', 'later'], dir); command('git', ['commit', '-qm', 'later'], dir);
     Object.assign(env, { [`EPIHUB_SRC_${key}`]: dir, [`EPIHUB_REV_${key}`]: hash });
     repos[name] = hash;
   }
@@ -68,7 +70,7 @@ test('preserves existing configuration and reuses an explicitly supplied connect
   const f = fixture();
   const dir = join(f.home, 'config/epihub'); mkdirSync(dir, {recursive:true});
   writeFileSync(join(dir, 'config.json'), '{"existing":true}\n');
-  const existing = join(f.root, 'epiplan');
+  const existing = join(f.root, 'epiplan'); mkdirSync(join(existing, '.venv/bin'), {recursive:true}); writeFileSync(join(existing, '.venv/bin/python'), '');
   const result = f.run('--only', 'epiplan,teams', '--existing', `epiplan=${existing}`);
   expect(result.status).toBe(0); expect(result.stdout).toContain('config.json.new');
   expect(readFileSync(join(dir, 'config.json'), 'utf8')).toBe('{"existing":true}\n');
@@ -86,6 +88,7 @@ test('reports missing prerequisites in French', () => {
 test('detects an existing installation through a chain of symlinks', () => {
   const f = fixture();
   const repo = join(f.root, 'epiplan');
+  mkdirSync(join(repo, '.venv/bin'), {recursive:true}); writeFileSync(join(repo, '.venv/bin/python'), '');
   const target = join(repo, 'epiplan'); writeFileSync(target, '#!/bin/sh\nexit 0\n'); chmodSync(target, 0o755);
   symlinkSync(target, join(f.root, 'alias'));
   symlinkSync(join(f.root, 'alias'), join(f.root, 'bin/epiplan'));
@@ -93,4 +96,56 @@ test('detects an existing installation through a chain of symlinks', () => {
   expect(result.status).toBe(0); expect(result.stdout).toContain('installation existante réutilisée');
   expect(existsSync(join(repo, 'marker'))).toBe(false);
   expect(JSON.parse(readFileSync(join(f.home, 'config/epihub/config.json'), 'utf8')).connectors.planning.args[0]).toBe(join(realpathSync(repo), 'server.py'));
+});
+
+
+test('retries an interrupted installer from scratch', () => {
+  const f = fixture(); writeFileSync(join(f.home, 'fail-once'), '');
+  expect(f.run('--only', 'epiplan').status).toBe(1);
+  expect(f.run('--only', 'epiplan').status).toBe(0);
+  expect(existsSync(join(f.home, 'data/epihub/connectors/epiplan/marker'))).toBe(true);
+});
+
+test('rejects an incomplete explicitly supplied installation', () => {
+  const f = fixture(); const result = f.run('--only', 'epiplan', '--existing', `epiplan=${f.root}`);
+  expect(result.status).toBe(1); expect(result.stderr).toContain('incomplète');
+});
+
+test('ignores a command found inside an unrelated git repository', () => {
+  const f = fixture(); const wrapper = join(f.root, 'epiplan/wrapper'); writeFileSync(wrapper, '#!/bin/sh\n'); chmodSync(wrapper, 0o755);
+  symlinkSync(wrapper, join(f.root, 'bin/epiplan'));
+  const result = f.run('--only', 'epiplan'); expect(result.status).toBe(0);
+  expect(result.stderr).toContain('ignorée');
+  expect(existsSync(join(f.home, 'data/epihub/connectors/epiplan/marker'))).toBe(true);
+});
+
+test('normalizes a relative existing path', () => {
+  const f = fixture(); const repo = join(f.root, 'epiplan'); mkdirSync(join(repo, '.venv/bin'), {recursive:true}); writeFileSync(join(repo, '.venv/bin/python'), '');
+  const relativePath = relative(process.cwd(), repo);
+  const result = f.run('--only', 'epiplan', '--existing', `epiplan=${relativePath}`); expect(result.status).toBe(0);
+  const config = JSON.parse(readFileSync(join(f.home, 'config/epihub/config.json'), 'utf8'));
+  expect(config.connectors.planning.args[0]).toBe(join(realpathSync(repo), 'server.py'));
+});
+
+test('rejects glob patterns in connector lists', () => {
+  const f = fixture(); const result = f.run('--only', '*'); expect(result.status).toBe(1); expect(result.stderr).toContain('Connecteur inconnu : *');
+});
+
+test('writes configuration with owner-only permissions', () => {
+  const f = fixture(); expect(f.run('--only', 'teams').status).toBe(0);
+  expect(statSync(join(f.home, 'config/epihub/config.json')).mode & 0o777).toBe(0o600);
+});
+
+test('detects the my-epitech executable', () => {
+  const f = fixture(); const repo = join(f.root, 'my-epitech-mcp');
+  chmodSync(join(repo, 'src/server.ts'), 0o755); symlinkSync(join(repo, 'src/server.ts'), join(f.root, 'bin/my-epitech'));
+  const result = f.run('--only', 'my-epitech-mcp'); expect(result.status).toBe(0);
+  expect(result.stdout).toContain('installation existante réutilisée');
+});
+
+test('dry run never calls npm, git or python overrides', () => {
+  const f = fixture(); const fail = join(f.root, 'fail'); writeFileSync(fail, '#!/bin/sh\nexit 99\n'); chmodSync(fail, 0o755);
+  for (const name of ['npm','git','python3']) { const p = join(f.root, 'bin', name); if (existsSync(p)) unlinkSync(p); symlinkSync(fail, p); }
+  Object.assign(f.env, { EPIHUB_NPM: fail, EPIHUB_PYTHON: fail });
+  expect(f.run('--dry-run').status).toBe(0); expect(existsSync(join(f.home, 'data'))).toBe(false);
 });

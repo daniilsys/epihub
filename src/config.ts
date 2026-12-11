@@ -29,3 +29,21 @@ export function launchSpec(connector: Connector, configDir: string, parentEnv: N
     args: connector.args, cwd: connector.cwd ? resolve(configDir, connector.cwd) : resolve(configDir), env };
 }
 export const configDirectory = (path: string) => dirname(resolve(path));
+
+/** Format a config loading/validation error without exposing file contents or values. */
+export function formatConfigError(error: unknown): string {
+  if (error instanceof z.ZodError) {
+    const fields = [...new Set(
+      error.issues
+        .map(issue => issue.path.map(String).join('.'))
+        .filter(Boolean)
+        .map(field => field.replace(/[^a-zA-Z0-9_.-]/g, '')),
+    )].slice(0, 5);
+    return fields.length > 0 ? `configuration invalide (${fields.join(', ')})` : 'configuration invalide';
+  }
+  if (error instanceof SyntaxError) return 'JSON invalide';
+  if (error && typeof error === 'object' && 'code' in error && typeof (error as { code?: unknown }).code === 'string') {
+    return 'lecture impossible';
+  }
+  return 'configuration invalide';
+}

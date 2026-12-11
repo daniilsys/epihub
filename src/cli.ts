@@ -13,7 +13,7 @@ Options :
   --allow-pay         autorise à demander confirmation pour un paiement`;
 
 import { generateBrief } from './brief.ts';
-import { configDirectory, defaultConfigPath, loadConfig } from './config.ts';
+import { configDirectory, defaultConfigPath, formatConfigError, loadConfig } from './config.ts';
 import { diagnose, sanitize } from './registry.ts';
 
 export async function main(argv: string[]): Promise<number> {
@@ -43,7 +43,7 @@ export async function main(argv: string[]): Promise<number> {
         else console.log(`${name} : ${result.count} outils`);
       }
       return results.some(result => result.error !== undefined) ? 1 : 0;
-    } catch (error) { console.error(`Configuration : erreur : ${sanitize(error instanceof Error ? error.message : String(error))}`); return 1; }
+    } catch (error) { console.error(`Configuration : erreur : ${formatConfigError(error)}`); return 1; }
   }
   if (command === "brief") {
     let path = defaultConfigPath();
@@ -64,12 +64,12 @@ export async function main(argv: string[]): Promise<number> {
       });
       console.log(result.output);
       return result.hasUnavailable ? 1 : 0;
-    } catch (error) { console.error(`Configuration : erreur : ${sanitize(error instanceof Error ? error.message : String(error))}`); return 1; }
+    } catch (error) { console.error(`Configuration : erreur : ${formatConfigError(error)}`); return 1; }
   }
   console.error(`Commande inconnue : ${command}\n\n${USAGE}`);
   return 2;
 }
 
 if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith("/epihub")) {
-  main(process.argv.slice(2)).then((code) => process.exit(code));
+  main(process.argv.slice(2)).then((code) => { process.exitCode = code; });
 }

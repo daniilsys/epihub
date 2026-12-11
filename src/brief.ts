@@ -4,8 +4,9 @@ import { DEFAULT_TIMEOUT_MS, sanitize, withConnectorClient, type ConnectorOutcom
 
 const TIMEZONE = 'Europe/Paris';
 const MAX_TEXT_LENGTH = 120;
-const MAX_EVENTS = 20;
+const MAX_EVENTS = 10;
 const MAX_MOULINETTE_ITEMS = 5;
+const MAX_CROUS_FORMULAS = 10;
 const MAX_DISHES_PER_FORMULA = 8;
 
 export interface BriefOptions {
@@ -28,6 +29,7 @@ interface SectionSpec {
   domain: Domain;
   label: string;
   defaultTool: string;
+  dateSensitive?: boolean;
   buildArgs: (ctx: BriefContext) => Record<string, unknown>;
   format: (data: unknown, ctx: BriefContext) => ConnectorOutcome<string>;
 }
@@ -37,6 +39,10 @@ function cleanText(value: unknown, maxLength = MAX_TEXT_LENGTH): string {
   const cleaned = sanitize(value).replace(/\s+/g, ' ').trim();
   if (cleaned.length <= maxLength) return cleaned;
   return `${cleaned.slice(0, Math.max(0, maxLength - 3)).trimEnd()}...`;
+}
+
+function formatMore(remaining: number): string {
+  return remaining === 1 ? '+1 autre' : `+${remaining} autres`;
 }
 
 function parisDateContext(date: Date): BriefContext {
@@ -77,10 +83,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function formatPlanning(data: unknown): ConnectorOutcome<string> {
-  if (!Array.isArray(data)) return { ok: false, error: 'réponse invalide' };
-  if (data.length === 0) return { ok: true, value: "Planning : aucun événement aujourd'hui" };
+  let items = data;
+  if (isRecord(items)) {
+    if (items.ok === false) return { ok: false, error: 'erreur du connecteur' };
+    // FastMCP serializes a single-element Python list as one TextContent object.
+    items = [items];
+  }
+  if (!Array.isArray(items)) return { ok: false, error: 'réponse invalide' };
+  if (items.length === 0) return { ok: true, value: "Planning : aucun événement aujourd'hui" };
   const lines = ['Planning :'];
-  for (const item of data.slice(0, MAX_EVENTS)) {
+  for (const item of items.slice(0, MAX_EVENTS)) {
     if (!isRecord(item)) return { ok: false, error: 'réponse invalide' };
     const start = formatTime(item.start);
     const end = formatTime(item.end);
@@ -88,6 +100,9 @@ function formatPlanning(data: unknown): ConnectorOutcome<string> {
     const title = cleanText(item.title, MAX_TEXT_LENGTH) || 'Sans titre';
     const prefix = moduleCode ? `[${moduleCode}] ` : '';
     lines.push(`- ${start}-${end} ${prefix}${title}`);
+  }
+  if (items.length > MAX_EVENTS) {
+    lines.push(`- ${formatMore(items.length - MAX_EVENTS)}`);
   }
   return { ok: true, value: lines.join('\n') };
 }
@@ -104,11 +119,14 @@ function formatMoulinette(data: unknown): ConnectorOutcome<string> {
     const total = typeof item.tests.total === 'number' ? item.tests.total : 0;
     const pct = typeof item.tests.percent === 'number' ? ` (${item.tests.percent}%)` : '';
     const flags = Array.isArray(item.failure_flags)
-      ? item.failure_flags.map(f => cleanText(f, 32)).filter(Boolean)
+      ? item.failure_flags.slice(0, 5).map(f => cleanText(f, 32)).filter(Boolean)
       : [];
     const unitPart = unit ? ` (${unit})` : '';
     const flagPart = flags.length > 0 ? ` [${flags.join(', ')}]` : '';
     lines.push(`- ${project}${unitPart} : ${passed}/${total}${pct}${flagPart}`);
+  }
+  if (data.length > MAX_MOULINETTE_ITEMS) {
+    lines.push(`- ${formatMore(data.length - MAX_MOULINETTE_ITEMS)}`);
   }
   return { ok: true, value: lines.join('\n') };
 }
@@ -116,13 +134,16 @@ function formatMoulinette(data: unknown): ConnectorOutcome<string> {
 function formatFormulas(formulas: unknown): string {
   if (!Array.isArray(formulas) || formulas.length === 0) return '';
   const rendered: string[] = [];
-  for (const formula of formulas) {
+  for (const formula of formulas.slice(0, MAX_CROUS_FORMULAS)) {
     if (!Array.isArray(formula)) continue;
     const dishes = formula
       .slice(0, MAX_DISHES_PER_FORMULA)
       .map(d => cleanText(d, 60))
       .filter(Boolean);
     if (dishes.length > 0) rendered.push(dishes.join(', '));
+  }
+  if (formulas.length > MAX_CROUS_FORMULAS && rendered.length > 0) {
+    rendered.push(formatMore(formulas.length - MAX_CROUS_FORMULAS));
   }
   return rendered.join(' / ');
 }
@@ -150,14 +171,14 @@ function formatTeams(data: unknown): ConnectorOutcome<string> {
     return { ok: false, error: 'réponse invalide' };
   }
   const unread = data.unreadCount;
-  if (unread === 0) return { ok: true, value: 'Teams : 0 message non lu' };
-  const msgWord = unread === 1 ? 'message non lu' : 'messages non lus';
+  if (unread === 0) return { ok: true, value: 'Teams : aucune conversation non lue' };
+  const convWord = unread === 1 ? 'conversation non lue' : 'conversations non lues';
   const dmCount = typeof data.dmCount === 'number' ? data.dmCount : 0;
   const channelCount = typeof data.channelCount === 'number' ? data.channelCount : 0;
   const channelWord = channelCount === 1 ? 'canal' : 'canaux';
   return {
     ok: true,
-    value: `Teams : ${unread} ${msgWord} (${dmCount} MP, ${channelCount} ${channelWord})`,
+    value: `Teams : ${unread} ${convWord} (${dmCount} MP, ${channelCount} ${channelWord})`,
   };
 }
 
@@ -166,6 +187,7 @@ const SECTIONS: readonly SectionSpec[] = [
     domain: 'planning',
     label: 'Planning',
     defaultTool: 'my_schedule',
+    dateSensitive: true,
     buildArgs: ctx => ({ start: ctx.todayYmd, end: ctx.tomorrowYmd }),
     format: data => formatPlanning(data),
   },
@@ -180,6 +202,7 @@ const SECTIONS: readonly SectionSpec[] = [
     domain: 'crous',
     label: 'Crous',
     defaultTool: 'get_week_menu',
+    dateSensitive: true,
     buildArgs: () => ({ days: 1 }),
     format: (data, ctx) => formatCrous(data, ctx),
   },
@@ -209,15 +232,29 @@ async function callReadTool(
     const res = await client.callTool({ name: toolName, arguments: args });
     if (res.isError) return { ok: false, error: 'erreur du connecteur' };
 
+    const structured = isRecord(res.structuredContent) ? res.structuredContent : undefined;
+    if (structured) {
+      if ('result' in structured) return { ok: true, value: structured.result };
+      if (Object.keys(structured).length > 0) return { ok: true, value: structured };
+    }
+
     const content = Array.isArray(res.content) ? res.content : [];
-    const textItem = content.find(
+    const textItems = content.filter(
       (item): item is { type: 'text'; text: string } =>
         isRecord(item) && item.type === 'text' && typeof item.text === 'string',
     );
-    if (!textItem) return { ok: false, error: 'réponse invalide' };
-
+    // FastMCP serializes an empty Python list as 0 text blocks.
+    if (textItems.length === 0) return { ok: true, value: [] };
+    if (textItems.length === 1) {
+      try {
+        return { ok: true, value: JSON.parse(textItems[0]!.text) };
+      } catch {
+        return { ok: false, error: 'réponse invalide' };
+      }
+    }
+    // FastMCP serializes a multi-element Python list as one TextContent block per element.
     try {
-      return { ok: true, value: JSON.parse(textItem.text) };
+      return { ok: true, value: textItems.map(item => JSON.parse(item.text)) };
     } catch {
       return { ok: false, error: 'réponse invalide' };
     }
@@ -237,7 +274,8 @@ export async function generateBrief(
   configDir: string,
   options: BriefOptions = {},
 ): Promise<BriefResult> {
-  const now = (options.now ?? (() => new Date()))();
+  const nowFn = options.now ?? (() => new Date());
+  const now = nowFn();
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const ctx = parisDateContext(now);
   const header = `Point du jour - ${formatParisHeaderDate(now)}`;
@@ -258,6 +296,9 @@ export async function generateBrief(
         configDir,
         timeoutMs,
       );
+      if (section.dateSensitive && parisDateContext(nowFn()).todayYmd !== ctx.todayYmd) {
+        return { text: `${section.label} : indisponible : date changée pendant la collecte`, unavailable: true };
+      }
       if (!rawOutcome.ok) {
         return { text: `${section.label} : indisponible : ${rawOutcome.error}`, unavailable: true };
       }

@@ -140,8 +140,12 @@ class Bypasses(unittest.TestCase):
         self.assertBlocked("git switch main && git push", self.feature)
 
     def test_git_dir_resolution_is_exact(self):
-        self.assertEqual(garde.git_dir(["git", "-C", "sub", "status"], "/base"), "/base/sub")
-        self.assertEqual(garde.git_dir(["git", "status"], "/base"), "/base")
+        base = tempfile.mkdtemp()
+        os.mkdir(os.path.join(base, "sub"))
+        self.assertEqual(garde.git_dir(["git", "-C", "sub", "status"], base), os.path.join(base, "sub"))
+        self.assertEqual(garde.git_dir(["git", "status"], base), base)
+        self.assertIsNone(garde.git_dir(["git", "-C", "missing", "status"], base))
+        self.assertIsNone(garde.git_dir(["git", "-C", "$X", "status"], base))
 
     def test_skip_flag_only_on_claude(self):
         flag = "--dangerously-" + "skip-permissions"
@@ -152,6 +156,50 @@ class Bypasses(unittest.TestCase):
 
     def test_stdout_redirect_is_not_a_separator(self):
         self.assertIsNone(garde.verdict("npm test 2>&1 | tail -5", self.feature, ""))
+
+
+class SecondReview(unittest.TestCase):
+    """Second relecteur pass on 11/12 (commit 000a19a): bypasses and false positives."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.main = make_repo("main")
+        cls.feature = make_repo("feature/x")
+        cls.flag = "--dangerously-" + "skip-permissions"
+
+    def test_bypasses_blocked(self):
+        cases = [
+            (f"pushd {self.feature} && popd && git commit -m x", self.main),
+            (f"bash -c 'claude {self.flag}'", self.feature),
+            (f"npx @anthropic-ai/claude-code {self.flag}", self.feature),
+            ("claude --permission-mode bypassPermissions", self.feature),
+            ("claude --permission-mode=bypassPermissions", self.feature),
+            ("X=/tmp; git -C $X commit -m x", self.feature),
+            (f"(cd {self.main} && git commit -m x)", self.feature),
+            (f"{{ cd {self.main} && git commit -m x; }}", self.feature),
+            ("/usr/bin/git commit -m x", self.main),
+            ("exec git commit -m x", self.main),
+            ("if true; then git commit -m x; fi", self.main),
+            (f"bash -c 'cd {self.main} && git commit -m x'", self.feature),
+            ("eval git commit -m x", self.main),
+            ("git push --all", self.feature),
+            ("git push origin --mirror", self.feature),
+        ]
+        for cmd, cwd in cases:
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(garde.verdict(cmd, cwd, ""), cmd)
+
+    def test_false_positives_allowed(self):
+        heredoc = "cat > notes.md <<'EOF'\ncd /nope; git commit -m x\nEOF\ngit status"
+        for cmd in [
+            "git switch -c feat/y main && git commit -m x",
+            "git checkout -b feat/y main && git commit -m x",
+            "git checkout main -- README.md && git commit -m x",
+            "git commit -m 'fix; cd foo' && git push -u origin feature/x",
+            heredoc,
+        ]:
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(garde.verdict(cmd, self.feature, ""), cmd)
 
 
 class Allows(unittest.TestCase):

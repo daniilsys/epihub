@@ -1,4 +1,4 @@
-export type Domain = 'planning' | 'intranet' | 'crous' | 'teams';
+export type Domain = 'planning' | 'intranet' | 'crous' | 'teams' | 'style';
 export type ToolClass = 'read' | 'write' | 'pay';
 
 export const registry: Readonly<Record<string, ToolClass>> = Object.freeze({
@@ -36,4 +36,7 @@ export const registry: Readonly<Record<string, ToolClass>> = Object.freeze({
   'teams/teams_epitech_chats': 'read',
   'teams/teams_epitech_unread': 'read',
   'teams/teams_epitech_messages': 'read',
+  'style/style_status': 'read',
+  'style/style_check_repo': 'read',
+  'style/style_check_code': 'read',
 });

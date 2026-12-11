@@ -5,19 +5,38 @@ Claude Code sends the tool call as JSON on stdin. Exit code 2 blocks the
 command and sends the stderr message back to the agent. Exit code 0 lets it run.
 
 Blocked:
-- any push to main, any forced push;
-- commit or merge while on main, `gh pr merge` (only the human merges);
+- any push to main, forced push, `push --all` / `--mirror`;
+- commit, merge, rebase while on main, `gh pr merge` (only the human merges);
 - reading secret files (.env, session.json, tokens.json), `.env.example` allowed;
-- skipping permissions (--dangerously-skip-permissions);
+- skipping permissions (the dangerous flag or `--permission-mode bypassPermissions`);
 - review gate: `gh pr create` before the `relecteur` agent ran in this session.
+
+The branch is read where the command runs: a `cd`/`pushd` is followed only when it
+is verifiable (existing directory, no expansion, followed by `&&`). Otherwise a git
+command that writes is refused: when in doubt, the hook says no.
+
+Limits (decided 11/12): this is a best-effort net, not a security boundary. Code run
+by a script, an alias or a file the agent wrote is out of reach. The real barrier for
+`main` is the GitHub branch protection, which also applies to admins.
 """
 import json
+import os
 import re
 import shlex
 import subprocess
 import sys
 
-SEGMENT_SPLIT = re.compile(r"&&|\|\||;|\||\n")
+SEPARATORS = {"&&", "||", ";", "|", "&", "|&", ";;"}
+GROUPING = {"(", ")", "{", "}"}
+SHELL_WORDS = {"sudo", "command", "env", "time", "exec", "nohup", "then", "do", "else", "elif", "if", "while", "until", "!"}
+MUTATING = {"commit", "push", "merge", "rebase", "cherry-pick", "am", "revert"}
+CD_COMMANDS = {"cd", "pushd"}
+UNFOLLOWABLE = {"popd", "dirs"}
+CD_OPTIONS = {"-L", "-P", "-e", "-@", "--"}
+SHELLS = {"bash", "sh", "zsh", "dash"}
+SKIP_FLAG = "--dangerously-" + "skip-permissions"
+BYPASS_MODE = "bypass" + "Permissions"
+HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?\n\s*\2\s*(?=\n|$)", re.S)
 SECRET_FILE = re.compile(
     r"(^|[\s/'\"=])(\.env(?!\.(example|sample|template)\b)(\.[\w-]+)?|session\.json|tokens\.json)(\b|$)"
 )
@@ -39,35 +58,83 @@ def current_branch(cwd):
         return ""
 
 
-def words(segment):
+def segments(command):
+    """Split a shell command into (tokens, following separator), quote-aware, heredoc bodies skipped."""
+    command = HEREDOC.sub("<<HEREDOC", command)
+    lexer = shlex.shlex(command.replace("\n", " ; "), posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
     try:
-        return shlex.split(segment)
-    except ValueError:
-        return segment.split()
+        tokens = list(lexer)
+    except ValueError:  # unbalanced quotes: fall back to a crude split, still checked
+        tokens = command.replace("\n", " ; ").split()
+    current = []
+    for tok in tokens:
+        if tok in SEPARATORS:
+            yield current, tok
+            current = []
+        elif tok in GROUPING:
+            continue
+        else:
+            current.append(tok)
+    yield current, ""
 
 
 def strip_prefix(tokens):
-    """Drop env assignments, `sudo`, `command`, so `X=1 git push` is seen as git."""
+    """Drop env assignments and shell words, so `X=1 exec git push` is seen as git."""
     i = 0
-    while i < len(tokens) and (re.match(r"^\w+=", tokens[i]) or tokens[i] in {"sudo", "command", "env", "time"}):
+    while i < len(tokens) and (re.match(r"^\w+=", tokens[i]) or tokens[i] in SHELL_WORDS):
         i += 1
     return tokens[i:]
 
 
-def check_git(tokens, branch):
-    if len(tokens) < 2 or tokens[0] != "git":
-        return None
-    # skip global options like `git -C dir push`
+def resolve(path, base):
+    path = os.path.expanduser(path)
+    return os.path.normpath(path if os.path.isabs(path) else os.path.join(base or os.getcwd(), path))
+
+
+def unverifiable(path):
+    return path == "-" or any(c in path for c in "$`*?")
+
+
+def git_dir(tokens, cwd):
+    """Directory a git command acts on: the last `-C <dir>` resolved against cwd, else cwd.
+
+    Returns None when a `-C` path cannot be verified (expansion or missing directory).
+    """
+    args, where = tokens[1:], cwd
+    while args and args[0].startswith("-"):
+        if args[0] == "-C" and len(args) > 1:
+            if unverifiable(args[1]):
+                return None
+            where = resolve(args[1], where)
+            if not os.path.isdir(where):
+                return None
+        args = args[2:] if args[0] in {"-C", "-c"} else args[1:]
+    return where
+
+
+def git_subcommand(tokens):
     args = tokens[1:]
     while args and args[0].startswith("-"):
         args = args[2:] if args[0] in {"-C", "-c"} else args[1:]
-    if not args:
-        return None
-    sub, rest = args[0], args[1:]
+    return (args[0], args[1:]) if args else ("", [])
+
+
+def switches_to_main(sub, rest):
+    """`git checkout main` / `git switch main`, not `-b x main` nor `main -- file`."""
+    if sub not in {"checkout", "switch"} or "--" in rest:
+        return False
+    if any(a in {"-b", "-B", "-c", "-C", "--orphan"} for a in rest):
+        return False
+    return [a for a in rest if not a.startswith("-")] == ["main"]
+
+
+def check_git(sub, rest, branch):
     if sub == "push":
-        if any(a in {"--force", "-f", "--force-with-lease", "--force-if-includes"} or a.startswith("--force") for a in rest) \
-                or any(a.startswith("+") for a in rest):
+        if any(a.startswith("--force") or a == "-f" for a in rest) or any(a.startswith("+") for a in rest):
             return "pas de push force"
+        if any(a in {"--all", "--mirror"} for a in rest):
+            return "pas de push --all ni --mirror : pousse seulement ta branche"
         refs = [a for a in rest if not a.startswith("-")]
         targets = refs[1:] if len(refs) > 1 else []
         if any(t == "main" or t.endswith(":main") or t.endswith("/main") for t in targets):
@@ -103,6 +170,15 @@ def check_secret(tokens):
     return None
 
 
+def check_permissions(tokens):
+    if not any("claude" in t for t in tokens):
+        return None
+    joined = " ".join(tokens)
+    if SKIP_FLAG in joined or BYPASS_MODE in joined:
+        return "le mode qui saute les permissions est interdit"
+    return None
+
+
 def relecteur_ran(transcript_path):
     """True if the transcript shows a call to the `relecteur` subagent."""
     if not transcript_path:
@@ -124,23 +200,60 @@ def check_review_gate(tokens, transcript_path):
     return None
 
 
-def verdict(command, cwd="", transcript_path=""):
+def verdict(command, cwd="", transcript_path="", depth=0):
     """Return a block reason, or None if the command may run."""
-    if "--dangerously-skip-permissions" in command:
-        return "le mode qui saute les permissions est interdit"
-    branch = None
-    for segment in SEGMENT_SPLIT.split(command):
-        tokens = strip_prefix(words(segment.strip()))
+    here = cwd or os.getcwd()
+    uncertain = False  # a cd we could not follow happened before
+    switched_to_main = False  # `git checkout main` earlier in the same command
+    branches = {}
+    for raw, following in segments(command):
+        tokens = strip_prefix(raw)
         if not tokens:
             continue
-        if tokens[0] == "git" and branch is None:
-            branch = current_branch(cwd)
-        reason = (
-            check_git(tokens, branch or "")
-            or check_gh(tokens)
-            or check_secret(tokens)
-            or check_review_gate(tokens, transcript_path)
-        )
+        reason = check_permissions(tokens)
+        if reason:
+            return reason
+        name = tokens[0].rsplit("/", 1)[-1]
+        # nested shells: check what they run, from the current directory
+        if depth < 3 and (name == "eval" or (name in SHELLS and "-c" in tokens)):
+            inner = " ".join(tokens[1:]) if name == "eval" else " ".join(tokens[tokens.index("-c") + 1:])
+            reason = verdict(inner, here, transcript_path, depth + 1)
+            if reason:
+                return reason
+            continue
+        if name in UNFOLLOWABLE:
+            uncertain = True
+            continue
+        if name in CD_COMMANDS:
+            args = [a for a in tokens[1:] if a not in CD_OPTIONS]
+            target = args[0] if args else "~"
+            path = resolve(target, here)
+            if following == "&&" and not unverifiable(target) and os.path.isdir(path):
+                here = path
+            else:
+                uncertain = True
+            continue
+        if name == "git":
+            tokens = ["git"] + tokens[1:]
+            sub, rest = git_subcommand(tokens)
+            if switches_to_main(sub, rest):
+                switched_to_main = True
+            where = git_dir(tokens, here)
+            if sub in MUTATING:
+                if any(re.match(r"^GIT_(DIR|WORK_TREE)=", t) for t in raw) or any(
+                    t.startswith(("--git-dir", "--work-tree")) for t in tokens
+                ):
+                    return "choix du depot par GIT_DIR, GIT_WORK_TREE ou --git-dir interdit pour une commande git qui ecrit"
+                if uncertain or where is None:
+                    return "dossier impossible a verifier avant une commande git qui ecrit : utilise `cd <dossier> && git ...` ou `git -C <dossier> ...` avec un chemin explicite"
+            if where is not None and where not in branches:
+                branches[where] = current_branch(where)
+            branch = "main" if switched_to_main else branches.get(where, "")
+            reason = check_git(sub, rest, branch)
+            if reason:
+                return reason
+            continue
+        reason = check_gh(tokens) or check_secret(tokens) or check_review_gate(tokens, transcript_path)
         if reason:
             return reason
     return None

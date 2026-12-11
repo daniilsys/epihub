@@ -1,0 +1,44 @@
+import { expect, it } from 'vitest';
+import { loadConfig } from '../src/config.ts';
+
+it('loads default and explicit configuration', async () => {
+  const config = await loadConfig('test/fixtures/config.json');
+  expect(Object.keys(config.connectors)).toEqual(['fake-planning', 'fake-crous', 'broken', 'hang']);
+});
+
+it('rejects missing, invalid and unsupported configuration', async () => {
+  const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = await mkdtemp(join(tmpdir(), 'epihub-config-'));
+  try {
+    await expect(loadConfig(join(dir, 'missing'))).rejects.toThrow();
+    const path = join(dir, 'config.json');
+    for (const data of ['{', '{"version":2,"connectors":{}}', '{"version":1,"connectors":{"x":{"domain":"other","command":"node"}}}', '{"version":1,"connectors":{"x":{"domain":"teams","command":3}}}']) {
+      await writeFile(path, data);
+      await expect(loadConfig(path)).rejects.toThrow();
+    }
+    await writeFile(path, '{"version":1,"connectors":{}}');
+    expect((await loadConfig(path)).connectors).toEqual({});
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+it('launchSpec filters environment and resolves paths', async () => {
+  const { launchSpec } = await import('../src/config.ts');
+  expect(launchSpec({ domain: 'teams', command: './server', args: [], cwd: 'work', env: ['EXTRA', 'ABSENT'] }, '/tmp/config', { PATH: '/bin', HOME: '/home', EXTRA: 'ok', SECRET: 'no' })).toEqual({ command: '/tmp/config/server', args: [], cwd: '/tmp/config/work', env: { PATH: '/bin', HOME: '/home', EXTRA: 'ok' } });
+  expect(launchSpec({ domain: 'teams', command: 'node', args: [], env: [] }, '/tmp/config', {}).command).toBe('node');
+});
+
+it('loads the default configuration path', async () => {
+  const { mkdtemp, mkdir, writeFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = await mkdtemp(join(tmpdir(), 'epihub-home-'));
+  const old = process.env.HOME;
+  try {
+    await mkdir(join(dir, '.config', 'epihub'), { recursive: true });
+    await writeFile(join(dir, '.config', 'epihub', 'config.json'), '{"version":1,"connectors":{}}');
+    process.env.HOME = dir;
+    expect((await loadConfig()).connectors).toEqual({});
+  } finally { if (old === undefined) delete process.env.HOME; else process.env.HOME = old; await rm(dir, { recursive: true, force: true }); }
+});

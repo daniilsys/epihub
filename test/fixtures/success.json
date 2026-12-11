@@ -1,0 +1,1 @@
+{"version":1,"connectors":{"fake-planning":{"domain":"planning","command":"node","args":["server.mjs","2"]},"fake-crous":{"domain":"crous","command":"node","args":["server.mjs","3"]}}}

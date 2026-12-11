@@ -22,3 +22,24 @@ describe("cli", () => {
     expect(out).toContain("doctor");
   });
 });
+
+it('doctor succeeds when every connector succeeds', () => {
+  const r = run('doctor', '--config', 'test/fixtures/success.json');
+  expect(r.status).toBe(0);
+  expect(r.stdout).toContain('fake-planning : 2 outils');
+});
+
+it('doctor reports all fixture connectors and exits 1', () => {
+  const r = run('doctor', '--config', 'test/fixtures/config.json');
+  expect(r.status).toBe(1);
+  expect(r.stdout).toContain('fake-planning : 2 outils');
+  expect(r.stdout).toContain('fake-crous : 3 outils');
+  expect(r.stderr).toContain('broken : erreur :');
+  expect(r.stderr).toContain('hang : erreur :');
+}, 15_000);
+
+it('rejects invalid doctor arguments', () => {
+  expect(run('doctor', '--config').status).toBe(1);
+  expect(run('doctor', '--bad').status).toBe(2);
+  expect(run('doctor', '--config', '/missing/config.json').status).toBe(1);
+});

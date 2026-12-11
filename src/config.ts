@@ -1,0 +1,29 @@
+import { readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname, resolve } from 'node:path';
+import { z } from 'zod';
+
+const connectorSchema = z.object({
+  domain: z.enum(['planning', 'intranet', 'crous', 'teams']),
+  command: z.string().min(1),
+  args: z.array(z.string()).default([]),
+  cwd: z.string().optional(),
+  env: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/)).default([]),
+}).strict();
+const configSchema = z.object({ version: z.literal(1), connectors: z.record(z.string().min(1), connectorSchema) }).strict();
+export type Connector = z.infer<typeof connectorSchema>;
+export type Config = z.infer<typeof configSchema>;
+export const defaultConfigPath = () => resolve(homedir(), '.config/epihub/config.json');
+export async function loadConfig(path = defaultConfigPath()): Promise<Config> {
+  return configSchema.parse(JSON.parse(await readFile(path, 'utf8')));
+}
+export function launchSpec(connector: Connector, configDir: string, parentEnv: NodeJS.ProcessEnv) {
+  const env: Record<string, string> = {};
+  for (const name of ['PATH', 'HOME', ...connector.env]) {
+    const value = parentEnv[name];
+    if (value !== undefined) env[name] = value;
+  }
+  return { command: /[\\/]/.test(connector.command) ? resolve(configDir, connector.command) : connector.command,
+    args: connector.args, cwd: connector.cwd ? resolve(configDir, connector.cwd) : resolve(configDir), env };
+}
+export const configDirectory = (path: string) => dirname(resolve(path));

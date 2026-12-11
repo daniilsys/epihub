@@ -12,11 +12,37 @@ Options :
   --config <fichier>  config à utiliser (défaut : ~/.config/epihub/config.json)
   --allow-pay         autorise à demander confirmation pour un paiement`;
 
+import { configDirectory, defaultConfigPath, loadConfig } from './config.ts';
+import { diagnose, sanitize } from './registry.ts';
+
 export async function main(argv: string[]): Promise<number> {
   const [command] = argv;
   if (!command || command === "--help" || command === "-h") {
     console.log(USAGE);
     return 0;
+  }
+  if (command === "doctor") {
+    let path = defaultConfigPath();
+    for (let i = 1; i < argv.length; i++) {
+      const arg = argv[i];
+      if (arg === '--config') {
+        const value = argv[++i];
+        if (!value || value.startsWith('-')) { console.error('Option --config : fichier manquant'); return 1; }
+        path = value;
+      } else { console.error(`Option inconnue : ${sanitize(arg ?? '')}`); return 2; }
+    }
+    try {
+      const config = await loadConfig(path);
+      const testTimeout = process.env.EPIHUB_TEST_TIMEOUT_MS;
+      const timeout = testTimeout && /^[1-9][0-9]*$/.test(testTimeout) ? Number(testTimeout) : undefined;
+      const results = await diagnose(config, configDirectory(path), timeout && Number.isSafeInteger(timeout) ? timeout : undefined);
+      for (const result of results) {
+        const name = sanitize(result.name);
+        if (result.error !== undefined) console.error(`${name} : erreur : ${result.error}`);
+        else console.log(`${name} : ${result.count} outils`);
+      }
+      return results.some(result => result.error !== undefined) ? 1 : 0;
+    } catch (error) { console.error(`Configuration : erreur : ${sanitize(error instanceof Error ? error.message : String(error))}`); return 1; }
   }
   console.error(`Commande inconnue : ${command}\n\n${USAGE}`);
   return 2;

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { expect, it, vi } from 'vitest';
 import type { CanUseTool, Options } from '@anthropic-ai/claude-agent-sdk';
-import { runAgent, type AgentQuery } from '../src/agent.ts';
+import { ask, runAgent, type AgentQuery } from '../src/agent.ts';
 import { loadConfig, type Config } from '../src/config.ts';
 
 const config: Config = {
@@ -32,6 +32,20 @@ const permission: Parameters<CanUseTool>[2] = {
   toolUseID: 'fictif',
   requestId: 'fictif',
 };
+
+it('formats an invalid configuration without displaying its contents', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'epihub-agent-config-'));
+  const filename = join(dir, 'config.json');
+  const stderr = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    await writeFile(filename, 'x-donnée-fictive');
+    expect(await ask(['Test ?', '--config', filename])).toBe(1);
+    expect(stderr).toHaveBeenCalledExactlyOnceWith('Configuration : erreur : JSON invalide');
+  } finally {
+    stderr.mockRestore();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 it('configures an isolated query and routes each simulated tool call through policy', async () => {
   const dir = join(tmpdir(), 'epihub-fictif');

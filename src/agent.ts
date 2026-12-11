@@ -12,6 +12,7 @@ import {
   defaultConfigPath,
   DEFAULT_AGENT_MAX_TURNS,
   DEFAULT_AGENT_MODEL,
+  formatConfigError,
   launchSpec,
   loadConfig,
   type Config,
@@ -178,7 +179,7 @@ export async function ask(argv: string[]): Promise<number> {
   try {
     config = await loadConfig(path);
   } catch (error) {
-    console.error(`Configuration : erreur : ${sanitize(error instanceof Error ? error.message : String(error))}`);
+    console.error(`Configuration : erreur : ${formatConfigError(error)}`);
     return 1;
   }
   return runAgent(question, config, configDirectory(path), {

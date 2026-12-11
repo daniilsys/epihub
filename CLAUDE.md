@@ -21,6 +21,7 @@ Ne pas les proposer sans qu'on le demande.
 - Pas d'envoi de message Teams, pas de marquage "lu" : le connecteur Teams est en lecture seule.
 - Pas d'appel direct à l'API Claude (`@anthropic-ai/sdk`, `fetch` vers api.anthropic.com) : le seul branchement modèle est le Claude Agent SDK.
 - Pas de multi-utilisateur, pas de comptes : un seul étudiant, sa machine.
+- Pas de copie du code du Banana Coding Style Checker (dépôt interne de l'organisation Epitech) dans ce dépôt public : epihub appelle les commandes installées sur la machine, rien de plus.
 
 ## Contraintes techniques
 
@@ -31,7 +32,7 @@ Ne pas les proposer sans qu'on le demande.
 - Modèle : `sonnet` par défaut, `maxTurns` borné ; réglables dans la config. Authentification : celle du Claude Code installé sur la machine (ou `ANTHROPIC_API_KEY` si elle est dans l'environnement) ; epihub ne la lit ni ne la stocke.
 - Connecteurs : tous des serveurs MCP en processus séparés, lancés en stdio depuis la config. Le connecteur Teams aussi (`epihub-teams-mcp`, dans ce dépôt) : le processus de la CLI ne manipule jamais de jeton.
 - Bibliothèques autorisées : le SDK ci-dessus, `@modelcontextprotocol/sdk` (client MCP pour `doctor` et `brief`, serveur pour Teams), `zod`, `vitest`, et en dev `typescript` (typecheck) et `@types/node`. Versions exactes épinglées. Toute autre dépendance : demander avant.
-- Configuration : `~/.config/epihub/config.json`, ou `--config <fichier>` qui a priorité. Format : `{ "version": 1, "connectors": { "<nom>": { "domain": "planning|intranet|crous|teams", "command": "...", "args": [], "cwd": "...", "env": ["NOM_DE_VARIABLE"] } } }`. Chemins relatifs au fichier de config. Rien de secret dedans. Chaque processus reçoit seulement `PATH`, `HOME` et les variables listées dans son `env`.
+- Configuration : `~/.config/epihub/config.json`, ou `--config <fichier>` qui a priorité. Format : `{ "version": 1, "connectors": { "<nom>": { "domain": "planning|intranet|crous|teams|style", "command": "...", "args": [], "cwd": "...", "env": ["NOM_DE_VARIABLE"], "setEnv": { "NOM": "valeur non secrète" } } } }`. Chemins relatifs au fichier de config. Rien de secret dedans. Chaque processus reçoit seulement `PATH`, `HOME` et les variables listées dans son `env`.
 - Données : rien d'écrit dans le dépôt à l'exécution ; pas de persistance de session du SDK sur disque si une option le permet (à vérifier dans les types).
 - Lancer l'app : `npx epihub <commande>` (ou `npm run dev -- <commande>`).
 - Lancer les tests : `npm test` (vitest puis les tests du hook, doit passer avant toute PR). Les tests n'appellent jamais de modèle ni de vrai service : le SDK est derrière une interface simulée, les connecteurs sont de faux serveurs MCP dans `test/fixtures/`.
@@ -98,6 +99,16 @@ Ne pas les proposer sans qu'on le demande.
 - Livrables : `src/brief.ts`.
 - Fait quand : un test avec faux connecteurs et une horloge fixée vérifie le contenu des quatre sections (valeurs et date), une section "non configuré" et une section "indisponible : <raison>" sans bloquer les autres ; démonstration : `npx epihub brief` sur les vrais connecteurs.
 
+### Étape 6 : installation en une commande
+- Objectif : `./install.sh` installe epihub et les connecteurs en appelant leurs propres installeurs, puis écrit la config.
+- Livrables : `install.sh`, tests dans `test/install/`.
+- Fait quand : les tests (faux `HOME`, faux dépôts git locaux, aucun réseau) montrent : `--dry-run` n'écrit rien ; un connecteur déjà installé est réutilisé et pas recloné ; chaque connecteur cloné est figé sur son commit ; la config générée passe la validation de `src/config.ts` ; une config existante n'est jamais écrasée (fichier `.new` à côté) ; un second lancement ne change rien ; aucun identifiant n'est demandé ni écrit, les étapes de connexion sont affichées à la fin.
+
+### Étape 7 : connecteur coding style (Banana)
+- Objectif : serveur MCP séparé `epihub-style-mcp` qui appelle le Banana Coding Style Checker installé sur la machine (`epiclang` avec le plug-in, `banana-check-repo`) et rend les fautes de norme ; s'il manque un morceau, il le dit et explique comment l'installer.
+- Livrables : `src/connectors/style/`, domaine `style` dans la config et le registre, fixtures de sortie fictives.
+- Fait quand : les tests (fausses commandes dans un `PATH` de test) donnent la sortie attendue exacte pour : aucune faute, fautes de repo (C-O1, C-O4), fautes de code avec fichier, ligne, colonne, gravité et règle ; outil absent : réponse "non installé" avec ce qui manque et la marche à suivre, sans erreur du serveur ; délai dépassé et sortie trop longue bornés ; aucun fichier créé ou modifié dans le dépôt analysé ; tous les outils classés `read`.
+
 ## Décisions prises en route
 
 - 11/12 : un seul agent au-dessus de tous les connecteurs, pas de sous-agents par domaine (origine : Daniil, "un seul suffit, il est au-dessus").
@@ -111,3 +122,6 @@ Ne pas les proposer sans qu'on le demande.
 - 11/12 : la CI `test` est un check obligatoire sur `main` (origine : orchestrateur, après la fusion du socle).
 - 11/12 : le hook garde-git est un filet au mieux, pas une frontière de sécurité ; en cas de doute il refuse ; la vraie barrière est la protection GitHub (origine : deux relectures du hook qui trouvaient toujours un contournement de plus).
 - 11/12 : le relecteur n'est jamais le modèle qui a écrit le code (GPT relit Gemini et inversement) (origine : orchestrateur, regard vraiment neuf).
+- 11/12 : champ `setEnv` dans la config pour les constantes non secrètes des connecteurs (`EPIPLAN_ENABLE_WRITES=1`...), `PATH` et `HOME` interdits (origine : orchestrateur, besoin de l'installeur ; validé en relecture de l'étape 1).
+- 11/12 : étape 6, un `install.sh` qui appelle les installeurs des connecteurs au lieu de les réécrire, réutilise une installation existante et n'écrase jamais une config (origine : Daniil, "un install.sh qui fait appel aux autres trucs").
+- 11/12 : étape 7, connecteur coding style : le dépôt Banana est interne à Epitech, donc on appelle la commande installée et on explique comment l'installer si elle manque, sans copier son code (origine : Daniil).

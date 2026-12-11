@@ -3,6 +3,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  realpathSync,
   readdirSync,
   readFileSync,
   rmSync,
@@ -20,7 +21,8 @@ import { registry } from "../../../src/policy/registry.ts";
 import { createStyleMcpServer } from "../../../src/connectors/style/server.ts";
 
 function makeTempDir(prefix: string): string {
-  return mkdtempSync(join(tmpdir(), prefix));
+  // Resolve symlinks (macOS /var -> /private/var) so cwd checks compare real paths.
+  return realpathSync(mkdtempSync(join(tmpdir(), prefix)));
 }
 
 function writeExecutable(dir: string, name: string, scriptBody: string): string {

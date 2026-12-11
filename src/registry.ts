@@ -34,7 +34,15 @@ class ProcessTransport implements Transport {
   async close() { this.onclose?.(); }
 }
 export type Diagnostic = { name: string; count?: number; error?: string };
-async function run(name: string, connector: Connector, configDir: string, timeout: number): Promise<Diagnostic> {
+export type ConnectorOutcome<T> = { ok: true; value: T } | { ok: false; error: string };
+
+/** Launch one MCP connector in its own process group, run `operationFn`, and always clean up. */
+export async function withConnectorClient<T>(
+  connector: Connector,
+  configDir: string,
+  timeout: number,
+  operationFn: (client: Client) => Promise<ConnectorOutcome<T>>,
+): Promise<ConnectorOutcome<T>> {
   const spec = launchSpec(connector, configDir, process.env);
   const child = spawn(spec.command, spec.args, { cwd: spec.cwd, env: spec.env, detached: true, stdio: 'pipe' });
   let stderr = '';
@@ -52,21 +60,13 @@ async function run(name: string, connector: Connector, configDir: string, timeou
     const operation = (async () => {
       try {
         await client.connect(new ProcessTransport(child, fail));
-        let cursor: string | undefined;
-        let count = 0;
-        do {
-          const page = await client.listTools(cursor ? { cursor } : {});
-          count += page.tools.length;
-          cursor = page.nextCursor;
-        } while (cursor);
-        return count;
+        return await operationFn(client);
       } catch { throw new Error('réponse invalide'); }
     })();
-    const count = await Promise.race([failure, operation, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`délai dépassé (${timeout} ms)`)), timeout); })]);
-    return { name, count };
+    return await Promise.race([failure, operation, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`délai dépassé (${timeout} ms)`)), timeout); })]);
   } catch (error) {
     const reason = error instanceof Error ? error.message : 'échec au démarrage';
-    return { name, error: reason };
+    return { ok: false, error: reason };
   } finally {
     if (timer) clearTimeout(timer);
     const signal = (sig: NodeJS.Signals) => { if (child.pid) { try { process.kill(-child.pid, sig); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; } } };
@@ -76,6 +76,20 @@ async function run(name: string, connector: Connector, configDir: string, timeou
     child.stdin.destroy(); child.stdout.destroy(); child.stderr.destroy();
     await client.close().catch(() => {});
   }
+}
+
+async function run(name: string, connector: Connector, configDir: string, timeout: number): Promise<Diagnostic> {
+  const outcome = await withConnectorClient(connector, configDir, timeout, async (client) => {
+    let cursor: string | undefined;
+    let count = 0;
+    do {
+      const page = await client.listTools(cursor ? { cursor } : {});
+      count += page.tools.length;
+      cursor = page.nextCursor;
+    } while (cursor);
+    return { ok: true, value: count };
+  });
+  return outcome.ok ? { name, count: outcome.value } : { name, error: outcome.error };
 }
 export async function diagnose(config: Config, configDir: string, timeout = DEFAULT_TIMEOUT_MS): Promise<Diagnostic[]> {
   const entries = Object.entries(config.connectors);

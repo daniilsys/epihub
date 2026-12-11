@@ -15,6 +15,7 @@ Options :
 import { generateBrief } from './brief.ts';
 import { configDirectory, defaultConfigPath, formatConfigError, loadConfig } from './config.ts';
 import { diagnose, sanitize } from './registry.ts';
+import { ask } from './agent.ts';
 
 export async function main(argv: string[]): Promise<number> {
   const [command] = argv;
@@ -66,6 +67,7 @@ export async function main(argv: string[]): Promise<number> {
       return result.hasUnavailable ? 1 : 0;
     } catch (error) { console.error(`Configuration : erreur : ${formatConfigError(error)}`); return 1; }
   }
+  if (command === 'ask') return ask(argv.slice(1));
   console.error(`Commande inconnue : ${command}\n\n${USAGE}`);
   return 2;
 }

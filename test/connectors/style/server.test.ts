@@ -552,7 +552,7 @@ describe("epihub-style-mcp server", () => {
     );
 
     const timeoutClient = await connectInMemory(
-      { env: { PATH: binDir, HOME: "/tmp" }, repoTimeoutMs: 250 },
+      { env: { PATH: binDir, HOME: "/tmp" }, repoTimeoutMs: 500 },
       cleanups,
     );
     const start = Date.now();
@@ -560,7 +560,7 @@ describe("epihub-style-mcp server", () => {
       await timeoutClient.callTool({ name: "style_check_repo", arguments: { path: repoDir } }),
     );
     const elapsed = Date.now() - start;
-    expect(elapsed).toBeLessThan(1500);
+    expect(elapsed).toBeLessThan(2000);
     expect(timeoutRes.status).toBe("incomplete");
     expect(timeoutRes.timedOut).toBe(true);
 

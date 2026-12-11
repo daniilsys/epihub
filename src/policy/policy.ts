@@ -23,5 +23,9 @@ export function decide(toolName: string, input: Record<string, unknown>, ctx: Co
   const classification = registry[key];
   if (classification === 'read') return { kind: 'allow' };
   if (classification === 'pay' && !ctx.allowPay) return { kind: 'deny', reason: 'Paiement refusé sans --allow-pay.' };
-  return { kind: 'confirm', preview: `Connecteur : ${connector}\nOutil : ${tool}\nArguments :\n${JSON.stringify(sorted(input), null, 2)}` };
+  const args = JSON.stringify(sorted(input), null, 2).replace(
+    /[\u202a-\u202e\u2066-\u2069]/g,
+    character => `\\u${character.charCodeAt(0).toString(16)}`,
+  );
+  return { kind: 'confirm', preview: `Connecteur : ${connector}\nOutil : ${tool}\nArguments :\n${args}` };
 }

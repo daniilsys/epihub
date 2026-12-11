@@ -57,6 +57,7 @@ it('configures an isolated query and routes each simulated tool call through pol
   expect(options).toMatchObject({
     tools: [],
     settingSources: [],
+    skills: [],
     persistSession: false,
     strictMcpConfig: true,
     model: 'sonnet',

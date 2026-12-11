@@ -67,6 +67,21 @@ describe('SDK-like executor', () => {
       expect(await result).toBe(false);
     }
   });
+  it('shows bidirectional controls in arguments as escapes and removes raw controls', async () => {
+    const source = new PassThrough();
+    const output = new PassThrough();
+    let displayed = '';
+    output.on('data', chunk => { displayed += chunk.toString(); });
+    const args = { title: 'figé\u202efictif' };
+    const decision = decide(write, args, { connectorDomains, allowPay: false });
+    if (decision.kind !== 'confirm') throw new Error('Expected confirmation');
+    const result = confirmTerminal('\u2066' + decision.preview + '\u2069', { input: source, output, isTTY: true });
+    source.write('non\n');
+    expect(await result).toBe(false);
+    expect(displayed).not.toMatch(/[\u202a-\u202e\u2066-\u2069]/);
+    const shown = displayed.split('Arguments :\n')[1]!.split('\nConfirmer ?')[0]!;
+    expect(JSON.parse(shown)).toEqual(args);
+  });
   it('removes terminal control sequences and accepts oui', async () => {
     const source = new PassThrough(); const output = new PassThrough(); let text = '';
     output.on('data', chunk => { text += chunk.toString(); });

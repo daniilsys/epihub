@@ -1,10 +1,10 @@
 import { createInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
-import { stripVTControlCharacters } from 'node:util';
+import { sanitize } from '../registry.ts';
 
 export function confirmTerminal(preview: string, streams: { input: Readable; output: Writable; isTTY: boolean }, signal?: AbortSignal): Promise<boolean> {
   if (!streams.isTTY || signal?.aborted) return Promise.resolve(false);
-  const clean = stripVTControlCharacters(preview).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '');
+  const clean = sanitize(preview, true);
   streams.output.write(`${clean}\nConfirmer ? (oui/non) : `);
   return new Promise(resolve => {
     let multipleLines = false;

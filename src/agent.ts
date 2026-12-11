@@ -99,6 +99,7 @@ export async function runAgent(question: string, config: Config, configDir: stri
         tools: [],
         permissionMode: 'default',
         settingSources: [],
+        skills: [],
         settings: { disableAllHooks: true, autoMemoryEnabled: false, permissions: { ask: ['mcp__*'] } },
         persistSession: false,
         model: config.agent?.model ?? DEFAULT_AGENT_MODEL,

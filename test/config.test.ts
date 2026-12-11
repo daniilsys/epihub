@@ -35,12 +35,14 @@ it('loads the default configuration path', async () => {
   const { join } = await import('node:path');
   const dir = await mkdtemp(join(tmpdir(), 'epihub-home-'));
   const old = process.env.HOME;
+  const oldXdg = process.env.XDG_CONFIG_HOME;
+  delete process.env.XDG_CONFIG_HOME; // CI runners set it; this test covers the HOME fallback.
   try {
     await mkdir(join(dir, '.config', 'epihub'), { recursive: true });
     await writeFile(join(dir, '.config', 'epihub', 'config.json'), '{"version":1,"connectors":{}}');
     process.env.HOME = dir;
     expect((await loadConfig()).connectors).toEqual({});
-  } finally { if (old === undefined) delete process.env.HOME; else process.env.HOME = old; await rm(dir, { recursive: true, force: true }); }
+  } finally { if (old === undefined) delete process.env.HOME; else process.env.HOME = old; if (oldXdg !== undefined) process.env.XDG_CONFIG_HOME = oldXdg; await rm(dir, { recursive: true, force: true }); }
 });
 
 it('rejects invalid connector names and validates setEnv', async () => {

@@ -102,6 +102,12 @@ if [ "$DRY" -eq 1 ]; then
   echo "Configuration : $CONFIG/config.json (ou config.json.new si elle existe) ; puis npx epihub doctor."
   exit 0
 fi
+if [ -z "${EPIHUB_PYTHON:-}" ]; then
+  # macOS ships python3 3.9: prefer the first python3.x on PATH that is recent enough.
+  for candidate in python3.13 python3.12 python3.11 python3.10; do
+    if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then PYTHON=$candidate; break; fi
+  done
+fi
 for tool in git node "$NPM" "$PYTHON"; do command -v "$tool" >/dev/null 2>&1 || { echo "Prérequis absent : $tool. Installez-le puis réessayez." >&2; exit 1; }; done
 node -e 'if (+process.versions.node.split(".")[0] < 26) process.exit(1)' || { echo 'Node.js 26 ou plus est requis.' >&2; exit 1; }
 "$PYTHON" -c 'import sys; sys.exit(sys.version_info < (3, 10))' || { echo 'Python 3.10 ou plus est requis.' >&2; exit 1; }
@@ -162,13 +168,12 @@ if (!fs.existsSync(file)) { writeNew(file); console.log(`Configuration créée :
 else if (fs.readFileSync(file, 'utf8') === content) console.log(`Configuration inchangée : ${file}`);
 else { const next = file + '.new'; if (!fs.existsSync(next)) writeNew(next); else if (fs.readFileSync(next, 'utf8') !== content) throw new Error(`Le fichier ${next} existe déjà et diffère ; il n'a pas été écrasé.`); console.log(`Configuration existante conservée ; proposition : ${next}`); }
 NODE
-cat <<'INSTRUCTIONS'
-Connexions à effectuer vous-même :
-- epiplan : lancez epiplan login.
-- my-epitech-mcp : dans son répertoire, lancez node src/cli.ts login.
-- Crous : remplissez ~/.config/crousandgo/.env puis lancez crousandgo login.
-- Teams : définissez TEAMS_EXPECTED_ACCOUNT et TEAMS_EXPECTED_TENANT_ID dans votre environnement ; TEAMS_ACCOUNT_MRI est facultative.
-- Coding style : epihub ask expliquera quoi installer.
-Diagnostic : un code non nul peut signaler un connecteur encore non configuré et ne fait pas échouer l'installation.
-INSTRUCTIONS
+# printf %q escapes the paths so the printed commands can be pasted as is.
+echo 'Connexions à effectuer vous-même :'
+selected epiplan && printf -- '- epiplan : lancez %q login.\n' "$EPIPLAN/bin/epiplan"
+selected my-epitech-mcp && printf -- '- my-epitech-mcp : lancez cd %q && node src/cli.ts login --browser (navigateur Microsoft, cochez "rester connecté").\n' "$MY"
+selected crousandgo-mcp && printf -- '- Crous : remplissez ~/.config/crousandgo/.env puis lancez %q login.\n' "$CROUS/.venv/bin/crousandgo"
+selected teams && echo '- Teams : définissez TEAMS_EXPECTED_ACCOUNT et TEAMS_EXPECTED_TENANT_ID dans votre environnement ; TEAMS_ACCOUNT_MRI est facultative.'
+selected style && echo '- Coding style : epihub ask expliquera quoi installer.'
+echo "Diagnostic : un code non nul peut signaler un connecteur encore non configuré et ne fait pas échouer l'installation."
 (cd "$ROOT" && npx epihub doctor) || echo 'Diagnostic incomplet : vérifiez les connexions ci-dessus.'

@@ -63,7 +63,7 @@ test('installs pinned local repositories and writes a valid configuration, then 
   const second = f.run(); expect(second.status).toBe(0); expect(second.stdout).toContain('réutilisée');
   expect(readFileSync(configPath, 'utf8')).toBe(before);
   expect(readdirSync(join(f.home, 'config/epihub'))).toEqual(['config.json']);
-  expect(first.stdout).toContain('epiplan login'); expect(first.stdout).toContain('crousandgo login');
+  expect(first.stdout).toContain('epiplan login'); expect(first.stdout).toContain('/.venv/bin/crousandgo" login');
 });
 
 test('preserves existing configuration and reuses an explicitly supplied connector', () => {
@@ -83,6 +83,20 @@ test('reports missing prerequisites in French', () => {
   const f = fixture(); Object.assign(f.env, {EPIHUB_PYTHON: join(f.root, 'absent')});
   const result = f.run(); expect(result.status).toBe(1); expect(result.stderr).toContain('Prérequis absent');
   expect(existsSync(join(f.home, 'data'))).toBe(false);
+});
+
+test('falls back to a newer python3.x when python3 is too old', () => {
+  const f = fixture(); delete (f.env as Record<string, string | undefined>).EPIHUB_PYTHON;
+  writeFileSync(join(f.root, 'bin/python3'), '#!/bin/sh\nexit 1\n');
+  writeFileSync(join(f.root, 'bin/python3.12'), '#!/bin/sh\nexit 0\n'); chmodSync(join(f.root, 'bin/python3.12'), 0o755);
+  const result = f.run(); expect(result.stderr).not.toContain('Python 3.10 ou plus est requis'); expect(result.status).toBe(0);
+});
+
+test('prints exact login commands with the installed connector paths', () => {
+  const f = fixture(); const result = f.run(); expect(result.status).toBe(0);
+  const base = join(f.home, 'data/epihub/connectors');
+  expect(result.stdout).toContain(`cd "${join(base, 'my-epitech-mcp')}" && node src/cli.ts login --browser`);
+  expect(result.stdout).toContain(`"${join(base, 'crousandgo-mcp')}/.venv/bin/crousandgo" login`);
 });
 
 test('detects an existing installation through a chain of symlinks', () => {

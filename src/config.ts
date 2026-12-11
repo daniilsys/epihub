@@ -11,7 +11,18 @@ const connectorSchema = z.object({
   env: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/)).default([]),
   setEnv: z.record(z.string().regex(/^[A-Z_][A-Z0-9_]*$/).refine(name => name !== 'PATH' && name !== 'HOME'), z.string().max(1024)).optional(),
 }).strict();
-const configSchema = z.object({ version: z.literal(1), connectors: z.record(z.string().regex(/^[a-z][a-z0-9-]{0,31}$/), connectorSchema) }).strict();
+export const DEFAULT_AGENT_MODEL = 'sonnet';
+export const DEFAULT_AGENT_MAX_TURNS = 12;
+
+const agentSchema = z.object({
+  model: z.string().trim().min(1).max(128).optional(),
+  maxTurns: z.number().int().min(1).max(30).optional(),
+}).strict();
+const configSchema = z.object({
+  version: z.literal(1),
+  connectors: z.record(z.string().regex(/^[a-z][a-z0-9-]{0,31}$/), connectorSchema),
+  agent: agentSchema.optional(),
+}).strict();
 export type Connector = z.infer<typeof connectorSchema>;
 export type Config = z.infer<typeof configSchema>;
 export const defaultConfigPath = () => resolve(homedir(), '.config/epihub/config.json');

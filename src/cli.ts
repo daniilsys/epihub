@@ -14,6 +14,7 @@ Options :
 
 import { configDirectory, defaultConfigPath, loadConfig } from './config.ts';
 import { diagnose, sanitize } from './registry.ts';
+import { ask } from './agent.ts';
 
 export async function main(argv: string[]): Promise<number> {
   const [command] = argv;
@@ -44,6 +45,7 @@ export async function main(argv: string[]): Promise<number> {
       return results.some(result => result.error !== undefined) ? 1 : 0;
     } catch (error) { console.error(`Configuration : erreur : ${sanitize(error instanceof Error ? error.message : String(error))}`); return 1; }
   }
+  if (command === 'ask') return ask(argv.slice(1));
   console.error(`Commande inconnue : ${command}\n\n${USAGE}`);
   return 2;
 }

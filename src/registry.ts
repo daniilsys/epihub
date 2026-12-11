@@ -6,7 +6,10 @@ import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
 import { launchSpec, type Config, type Connector } from './config.ts';
 
 export const DEFAULT_TIMEOUT_MS = 10_000;
-export const sanitize = (text: string) => text.replace(/\x1b(?:\[[0-?]*[ -/]*[@-~]|[\]PX^_][\s\S]*?(?:\x07|\x1b\\)|[@-_])|[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '');
+export const sanitize = (text: string, preserveNewlines = false) => text.replace(
+  /\x1b(?:\[[0-?]*[ -/]*[@-~]|[\]PX^_][\s\S]*?(?:\x07|\x1b\\)|[@-_])|[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g,
+  sequence => preserveNewlines && sequence === '\n' ? sequence : '',
+);
 class ProcessTransport implements Transport {
   onclose?: () => void;
   onerror?: (error: Error) => void;

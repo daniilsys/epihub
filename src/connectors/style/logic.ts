@@ -1,9 +1,10 @@
 /**
  * Pure business logic for the Banana coding style connector:
- * control-sequence sanitization, output parsing, severity summaries, and install guidance.
+ * control-sequence sanitization, path normalization, output parsing,
+ * severity summaries, and install guidance.
  */
 
-import { isAbsolute, relative, sep } from "node:path";
+import { isAbsolute, relative, resolve } from "node:path";
 
 export type Severity = "Fatal" | "Major" | "Minor" | "Info";
 
@@ -31,6 +32,8 @@ export interface SeveritySummary {
   total: number;
 }
 
+const OUTSIDE_REPO_LABEL = "<hors dépôt>";
+
 const CONTROL_SEQ_RE =
   /\x1b(?:\[[0-?]*[ -/]*[@-~]|[\]PX^_][\s\S]*?(?:\x07|\x1b\\)|[@-_])|[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g;
 
@@ -40,10 +43,20 @@ const REPO_LINE_RE =
 const CODE_LINE_RE =
   /^(.+?):(\d+):(\d+):\s+warning:\s+\[Banana\]\s+\[(Fatal|Major|Minor|Info)\]\s+(.+?)\s+\(([A-Z0-9-]+)\)$/;
 
-const CLANG_DIAG_RE = /^.+?:\d+:\d+:\s+(?:fatal error|error|warning|note):/;
+const CLANG_DIAG_RE = /^.+?:\d+:\d+:\s+(fatal error|error|warning|note):/;
 
 export function sanitizeText(text: string): string {
   return text.replace(CONTROL_SEQ_RE, "");
+}
+
+export function normalizeRepoPath(file: string, repoRoot: string): string {
+  const candidate = isAbsolute(file) ? file : resolve(repoRoot, file);
+  const rel = relative(repoRoot, candidate);
+  if (rel === "") return ".";
+  if (rel.startsWith("..") || isAbsolute(rel)) {
+    return OUTSIDE_REPO_LABEL;
+  }
+  return rel;
 }
 
 export function summarizeSeverities(
@@ -63,7 +76,10 @@ export function summarizeSeverities(
   return summary;
 }
 
-export function parseRepoOutput(output: string): {
+export function parseRepoOutput(
+  output: string,
+  repoRoot: string,
+): {
   violations: RepoViolation[];
   summary: SeveritySummary;
 } {
@@ -76,7 +92,7 @@ export function parseRepoOutput(output: string): {
     const [, file, severity, message, rule] = match;
     if (!file || !severity || !message || !rule) continue;
     violations.push({
-      file,
+      file: normalizeRepoPath(file, repoRoot),
       severity: severity as Severity,
       message,
       rule,
@@ -88,20 +104,6 @@ export function parseRepoOutput(output: string): {
   };
 }
 
-function normalizeRelativeFile(file: string, repoRoot: string): string {
-  let normalized = file;
-  if (isAbsolute(normalized)) {
-    const rel = relative(repoRoot, normalized);
-    if (rel && !rel.startsWith("..") && !isAbsolute(rel)) {
-      normalized = rel;
-    }
-  }
-  if (normalized.startsWith(`.${sep}`) || normalized.startsWith("./")) {
-    normalized = normalized.slice(2);
-  }
-  return normalized;
-}
-
 export function parseCodeOutput(
   output: string,
   repoRoot: string,
@@ -109,9 +111,11 @@ export function parseCodeOutput(
   violations: CodeViolation[];
   summary: SeveritySummary;
   otherDiagnosticsCount: number;
+  hasClangError: boolean;
 } {
   const violations: CodeViolation[] = [];
   let otherDiagnosticsCount = 0;
+  let hasClangError = false;
 
   for (const rawLine of output.split(/\r?\n/)) {
     const line = sanitizeText(rawLine).trim();
@@ -121,7 +125,7 @@ export function parseCodeOutput(
       const [, file, lineStr, colStr, severity, message, rule] = match;
       if (!file || !lineStr || !colStr || !severity || !message || !rule) continue;
       violations.push({
-        file: normalizeRelativeFile(file, repoRoot),
+        file: normalizeRepoPath(file, repoRoot),
         line: Number.parseInt(lineStr, 10),
         column: Number.parseInt(colStr, 10),
         severity: severity as Severity,
@@ -130,8 +134,12 @@ export function parseCodeOutput(
       });
       continue;
     }
-    if (CLANG_DIAG_RE.test(line)) {
+    const diagMatch = CLANG_DIAG_RE.exec(line);
+    if (diagMatch) {
       otherDiagnosticsCount += 1;
+      if (diagMatch[1] === "error" || diagMatch[1] === "fatal error") {
+        hasClangError = true;
+      }
     }
   }
 
@@ -139,6 +147,7 @@ export function parseCodeOutput(
     violations,
     summary: summarizeSeverities(violations),
     otherDiagnosticsCount,
+    hasClangError,
   };
 }
 

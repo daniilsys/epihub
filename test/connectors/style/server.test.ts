@@ -30,6 +30,32 @@ function writeExecutable(dir: string, name: string, scriptBody: string): string 
   return filePath;
 }
 
+function writeCheckingEpiclang(dir: string, body: string): string {
+  const prologue = [
+    'has_c=0; has_o=0; prev=""',
+    'for arg in "$@"; do',
+    '  if [ "$arg" = "-c" ]; then has_c=1; fi',
+    '  if [ "$prev" = "-o" ] && [ "$arg" = "/dev/null" ]; then has_o=1; fi',
+    '  prev="$arg"',
+    "done",
+    'if [ "$has_c" -ne 1 ] || [ "$has_o" -ne 1 ]; then',
+    '  echo "missing -c or -o /dev/null" >&2',
+    "  exit 2",
+    "fi",
+  ].join("\n");
+  return writeExecutable(dir, "epiclang", `${prologue}\n${body}`);
+}
+
+function writeCheckingBananaRepo(dir: string, expectedCwd: string, body: string): string {
+  const prologue = [
+    `if [ "$(pwd -P)" != "${expectedCwd}" ]; then`,
+    '  echo "unexpected cwd: $(pwd -P)" >&2',
+    "  exit 2",
+    "fi",
+  ].join("\n");
+  return writeExecutable(dir, "banana-check-repo", `${prologue}\n${body}`);
+}
+
 function snapshotTree(root: string): Array<{ rel: string; kind: string; content?: string }> {
   const entries: Array<{ rel: string; kind: string; content?: string }> = [];
   function walk(current: string, prefix: string): void {
@@ -72,6 +98,14 @@ function parseToolJson(result: Awaited<ReturnType<Client["callTool"]>>): Record<
   return JSON.parse(text) as Record<string, unknown>;
 }
 
+function expectInstallInstructions(instructions: unknown): void {
+  const text = String(instructions);
+  expect(text).toContain("epiclang");
+  expect(text).toContain("ppa:epitech/ppa");
+  expect(text).toContain("Docker");
+  expect(text).toContain("Epitech");
+}
+
 describe("epihub-style-mcp server", () => {
   const tempDirs: string[] = [];
   const cleanups: Array<() => Promise<void>> = [];
@@ -111,14 +145,14 @@ describe("epihub-style-mcp server", () => {
     expect(registry["style/style_check_code"]).toBe("read");
   });
 
-  it("reports installed status accurately and gives instructions without personal paths when missing", async () => {
+  it("reports installed status using plugin probe and gives instructions without personal paths", async () => {
     const binDir = makeTempDir("epihub-style-bin-");
     const pluginDir = makeTempDir("epihub-style-plug-");
     tempDirs.push(binDir, pluginDir);
 
-    writeExecutable(binDir, "epiclang", "exit 0");
+    writeCheckingEpiclang(binDir, "exit 0");
 
-    const client = await connectInMemory(
+    const clientMissing = await connectInMemory(
       {
         env: { PATH: binDir, HOME: "/Users/fictive_student" },
         pluginSearchPaths: [pluginDir],
@@ -126,7 +160,9 @@ describe("epihub-style-mcp server", () => {
       cleanups,
     );
 
-    const status = parseToolJson(await client.callTool({ name: "style_status", arguments: {} }));
+    const status = parseToolJson(
+      await clientMissing.callTool({ name: "style_status", arguments: {} }),
+    );
     expect(status.ready).toBe(false);
     expect(status.installed).toEqual({
       epiclang: true,
@@ -134,11 +170,86 @@ describe("epihub-style-mcp server", () => {
       bananaCheckRepo: false,
     });
     expect(status.missing).toEqual(["epiclang-plugin-banana.so", "banana-check-repo"]);
-    expect(String(status.instructions)).toContain("ppa:epitech/ppa");
+    expectInstallInstructions(status.instructions);
     expect(JSON.stringify(status)).not.toContain("/Users/fictive_student");
   });
 
-  it("checks repo with no violations and with C-O1 / C-O4 violations, leaving repo untouched", async () => {
+  it("probes whether epiclang actually loads the Banana plugin and caches the probe", async () => {
+    const binDir = makeTempDir("epihub-style-bin-");
+    const pluginDir = makeTempDir("epihub-style-plug-");
+    const repoDir = makeTempDir("epihub-style-repo-");
+    const countDir = makeTempDir("epihub-style-cnt-");
+    tempDirs.push(binDir, pluginDir, repoDir, countDir);
+
+    writeFileSync(join(pluginDir, "epiclang-plugin-banana.so"), "", "utf8");
+    mkdirSync(join(repoDir, "src"));
+    writeFileSync(join(repoDir, "src", "main.c"), "int main(void) { return 0; }\n", "utf8");
+
+    // Fake epiclang that does NOT emit any [Banana] diagnostic
+    writeCheckingEpiclang(binDir, "exit 0");
+
+    const clientUnloaded = await connectInMemory(
+      { env: { PATH: binDir, HOME: "/tmp" }, pluginSearchPaths: [pluginDir] },
+      cleanups,
+    );
+
+    const statusUnloaded = parseToolJson(
+      await clientUnloaded.callTool({ name: "style_status", arguments: {} }),
+    );
+    expect(statusUnloaded.ready).toBe(false);
+    expect(statusUnloaded.installed).toEqual({
+      epiclang: true,
+      plugin: false,
+      bananaCheckRepo: false,
+    });
+    expect(statusUnloaded.missing).toContain("plug-in Banana non chargé par epiclang");
+    expectInstallInstructions(statusUnloaded.instructions);
+
+    const codeUnloaded = parseToolJson(
+      await clientUnloaded.callTool({ name: "style_check_code", arguments: { path: repoDir } }),
+    );
+    expect(codeUnloaded.status).toBe("not_installed");
+    expect(codeUnloaded.missing).toContain("plug-in Banana non chargé par epiclang");
+    expectInstallInstructions(codeUnloaded.instructions);
+
+    // Now fake epiclang that DOES emit [Banana] on probe, and track probe count
+    writeCheckingEpiclang(
+      binDir,
+      [
+        `echo "call" >> "${countDir}/calls"`,
+        'for a in "$@"; do',
+        '  case "$a" in *probe*) echo "probe.c:1:81: warning: [Banana] [Minor] line too long (C-F3)" >&2 ;; esac',
+        "done",
+        "exit 0",
+      ].join("\n"),
+    );
+
+    const clientLoaded = await connectInMemory(
+      { env: { PATH: binDir, HOME: "/tmp" }, pluginSearchPaths: [pluginDir] },
+      cleanups,
+    );
+
+    const status1 = parseToolJson(
+      await clientLoaded.callTool({ name: "style_status", arguments: {} }),
+    );
+    expect(status1.installed).toEqual({
+      epiclang: true,
+      plugin: true,
+      bananaCheckRepo: false,
+    });
+
+    const code1 = parseToolJson(
+      await clientLoaded.callTool({ name: "style_check_code", arguments: { path: repoDir } }),
+    );
+    expect(code1.status).toBe("ok");
+    expect(code1.violations).toEqual([]);
+
+    // Probe ran once (cached), then 1 call for src/main.c => 2 total calls
+    const calls = readFileSync(join(countDir, "calls"), "utf8").trim().split("\n");
+    expect(calls).toHaveLength(2);
+  });
+
+  it("checks repo with no violations, C-O1/C-O4 violations, and rejects invalid exit-1 without Banana output (B1)", async () => {
     const binDir = makeTempDir("epihub-style-bin-");
     const repoDir = makeTempDir("epihub-style-repo-");
     tempDirs.push(binDir, repoDir);
@@ -146,9 +257,9 @@ describe("epihub-style-mcp server", () => {
     writeFileSync(join(repoDir, "Makefile"), "all:\n", "utf8");
     const before = snapshotTree(repoDir);
 
-    writeExecutable(
+    writeCheckingBananaRepo(
       binDir,
-      "banana-check-repo",
+      repoDir,
       'echo "Checking delivery files in ."\nexit 0',
     );
 
@@ -168,9 +279,9 @@ describe("epihub-style-mcp server", () => {
     expect(cleanRes.summary).toEqual({ Fatal: 0, Major: 0, Minor: 0, Info: 0, total: 0 });
     expect(snapshotTree(repoDir)).toEqual(before);
 
-    writeExecutable(
+    writeCheckingBananaRepo(
       binDir,
-      "banana-check-repo",
+      repoDir,
       [
         'echo "Checking delivery files in ."',
         'echo "./mon_binaire: [Banana] [Major] unwanted binary file (C-O1)"',
@@ -185,13 +296,13 @@ describe("epihub-style-mcp server", () => {
     expect(dirtyRes.status).toBe("ok");
     expect(dirtyRes.violations).toEqual([
       {
-        file: "./mon_binaire",
+        file: "mon_binaire",
         severity: "Major",
         message: "unwanted binary file",
         rule: "C-O1",
       },
       {
-        file: "./src/main.c~",
+        file: "src/main.c~",
         severity: "Minor",
         message: "backup file",
         rule: "C-O4",
@@ -199,24 +310,36 @@ describe("epihub-style-mcp server", () => {
     ]);
     expect(dirtyRes.summary).toEqual({ Fatal: 0, Major: 1, Minor: 1, Info: 0, total: 2 });
     expect(snapshotTree(repoDir)).toEqual(before);
+
+    // B1: exit 1 with an error message and NO recognized Banana line => status: "error"
+    writeCheckingBananaRepo(
+      binDir,
+      repoDir,
+      'echo "fatal: internal script crash" >&2\nexit 1',
+    );
+    const fakeOkRes = parseToolJson(
+      await client.callTool({ name: "style_check_repo", arguments: { path: repoDir } }),
+    );
+    expect(fakeOkRes.status).toBe("error");
+    expect(String(fakeOkRes.message)).not.toContain("internal script crash");
   });
 
-  it("returns non installé without crashing when banana-check-repo or plugin is missing", async () => {
+  it("returns non installé with full instructions when banana-check-repo or epiclang is missing", async () => {
     const emptyBin = makeTempDir("epihub-style-empty-");
-    const binWithEpiclang = makeTempDir("epihub-style-epiclang-");
-    const emptyPluginDir = makeTempDir("epihub-style-noplug-");
+    const pluginDir = makeTempDir("epihub-style-plug-");
     const repoDir = makeTempDir("epihub-style-repo-");
-    tempDirs.push(emptyBin, binWithEpiclang, emptyPluginDir, repoDir);
+    tempDirs.push(emptyBin, pluginDir, repoDir);
 
+    writeFileSync(join(pluginDir, "epiclang-plugin-banana.so"), "", "utf8");
     mkdirSync(join(repoDir, "src"));
     writeFileSync(join(repoDir, "src", "main.c"), "int main(void) { return 0; }\n", "utf8");
-    writeExecutable(binWithEpiclang, "epiclang", "exit 0");
 
-    const clientNoRepo = await connectInMemory(
-      { env: { PATH: emptyBin, HOME: "/tmp" }, pluginSearchPaths: [emptyPluginDir] },
+    const client = await connectInMemory(
+      { env: { PATH: emptyBin, HOME: "/tmp" }, pluginSearchPaths: [pluginDir] },
       cleanups,
     );
-    const repoMissingRes = await clientNoRepo.callTool({
+
+    const repoMissingRes = await client.callTool({
       name: "style_check_repo",
       arguments: { path: repoDir },
     });
@@ -225,59 +348,151 @@ describe("epihub-style-mcp server", () => {
     expect(repoPayload.status).toBe("not_installed");
     expect(String(repoPayload.message)).toContain("non installé");
     expect(repoPayload.missing).toEqual(["banana-check-repo"]);
+    expectInstallInstructions(repoPayload.instructions);
 
-    const clientNoPlugin = await connectInMemory(
-      { env: { PATH: binWithEpiclang, HOME: "/tmp" }, pluginSearchPaths: [emptyPluginDir] },
-      cleanups,
-    );
-    const codeMissingPluginRes = await clientNoPlugin.callTool({
+    const epiclangMissingRes = await client.callTool({
       name: "style_check_code",
       arguments: { path: repoDir },
     });
-    expect(codeMissingPluginRes.isError).not.toBe(true);
-    const codePayload = parseToolJson(codeMissingPluginRes);
+    expect(epiclangMissingRes.isError).not.toBe(true);
+    const codePayload = parseToolJson(epiclangMissingRes);
     expect(codePayload.status).toBe("not_installed");
     expect(String(codePayload.message)).toContain("non installé");
-    expect(codePayload.missing).toEqual(["epiclang-plugin-banana.so"]);
+    expect(codePayload.missing).toContain("epiclang");
+    expectInstallInstructions(codePayload.instructions);
   });
 
-  it("checks C files, excludes .git/tests/bonus and outside symlinks, filters env, and leaves repo unchanged", async () => {
+  it("marks compilation failures as incomplete with filesFailed and keeps found violations (B1, C2)", async () => {
     const binDir = makeTempDir("epihub-style-bin-");
     const pluginDir = makeTempDir("epihub-style-plug-");
     const repoDir = makeTempDir("epihub-style-repo-");
-    const outsideDir = makeTempDir("epihub-style-outside-");
+    tempDirs.push(binDir, pluginDir, repoDir);
+
+    writeFileSync(join(pluginDir, "epiclang-plugin-banana.so"), "", "utf8");
+    mkdirSync(join(repoDir, "src"));
+    writeFileSync(join(repoDir, "src", "a.c"), "int a(void) { return 0; }\n", "utf8");
+    writeFileSync(join(repoDir, "src", "b.c"), '#include "missing.h"\n', "utf8");
+
+    writeCheckingEpiclang(
+      binDir,
+      [
+        'for a in "$@"; do',
+        '  case "$a" in',
+        '    *probe*) echo "probe.c:1:81: warning: [Banana] [Minor] line too long (C-F3)" >&2; exit 0 ;;',
+        '    *b.c) echo "src/b.c:1:10: fatal error: \'missing.h\' file not found" >&2; echo "src/b.c:2:1: warning: [Banana] [Info] trailing (C-G3)" >&2; exit 1 ;;',
+        "  esac",
+        "done",
+        "exit 0",
+      ].join("\n"),
+    );
+
+    const client = await connectInMemory(
+      { env: { PATH: binDir, HOME: "/tmp" }, pluginSearchPaths: [pluginDir] },
+      cleanups,
+    );
+
+    const res = parseToolJson(
+      await client.callTool({ name: "style_check_code", arguments: { path: repoDir } }),
+    );
+    expect(res.status).toBe("incomplete");
+    expect(res.filesChecked).toBe(2);
+    expect(res.filesFailed).toBe(1);
+    expect(res.failedFiles).toEqual([{ file: "src/b.c", reason: "échec de compilation" }]);
+    expect(res.violations).toEqual([
+      {
+        file: "src/b.c",
+        line: 2,
+        column: 1,
+        severity: "Info",
+        message: "trailing",
+        rule: "C-G3",
+      },
+    ]);
+  });
+
+  it("refuses include/ or file symlinks pointing outside repo (B3)", async () => {
+    const binDir = makeTempDir("epihub-style-bin-");
+    const pluginDir = makeTempDir("epihub-style-plug-");
+    const repoDir = makeTempDir("epihub-style-repo-");
+    const outsideDir = makeTempDir("epihub-style-out-");
+    tempDirs.push(binDir, pluginDir, repoDir, outsideDir);
+
+    writeFileSync(join(pluginDir, "epiclang-plugin-banana.so"), "", "utf8");
+    writeCheckingEpiclang(
+      binDir,
+      'echo "probe.c:1:81: warning: [Banana] [Minor] line too long (C-F3)" >&2; exit 0',
+    );
+    symlinkSync(outsideDir, join(repoDir, "include"));
+    writeFileSync(join(repoDir, "main.c"), "int main(void) { return 0; }\n", "utf8");
+
+    const client = await connectInMemory(
+      { env: { PATH: binDir, HOME: "/tmp" }, pluginSearchPaths: [pluginDir] },
+      cleanups,
+    );
+
+    const resInclude = parseToolJson(
+      await client.callTool({ name: "style_check_code", arguments: { path: repoDir } }),
+    );
+    expect(resInclude.status).toBe("error");
+    expect(String(resInclude.message)).toContain("hors du dépôt");
+
+    rmSync(join(repoDir, "include"));
+    writeFileSync(join(outsideDir, "secret.c"), "int d;\n", "utf8");
+    symlinkSync(join(outsideDir, "secret.c"), join(repoDir, "escape.c"));
+
+    const resFile = parseToolJson(
+      await client.callTool({ name: "style_check_code", arguments: { path: repoDir } }),
+    );
+    expect(resFile.status).toBe("error");
+    expect(String(resFile.message)).toContain("hors du dépôt");
+  });
+
+  it("ignores relative PATH entries, prefixes ./ for dash-leading filenames, filters env, and leaves repo unchanged (B4, C3)", async () => {
+    const binDir = makeTempDir("epihub-style-bin-");
+    const relBinDir = makeTempDir("epihub-style-relbin-");
+    const pluginDir = makeTempDir("epihub-style-plug-");
+    const repoDir = makeTempDir("epihub-style-repo-");
     const logDir = makeTempDir("epihub-style-log-");
-    tempDirs.push(binDir, pluginDir, repoDir, outsideDir, logDir);
+    tempDirs.push(binDir, relBinDir, pluginDir, repoDir, logDir);
 
     writeFileSync(join(pluginDir, "epiclang-plugin-banana.so"), "", "utf8");
     mkdirSync(join(repoDir, "src"));
     mkdirSync(join(repoDir, ".git"));
     mkdirSync(join(repoDir, "tests"));
     mkdirSync(join(repoDir, "bonus"));
-    writeFileSync(join(repoDir, "src", "main.c"), "int main(void) { return 0; }\n", "utf8");
+    writeFileSync(join(repoDir, "src", "-demo.c"), "int main(void) { return 0; }\n", "utf8");
     writeFileSync(join(repoDir, ".git", "ignored.c"), "int a;\n", "utf8");
     writeFileSync(join(repoDir, "tests", "test_a.c"), "int b;\n", "utf8");
     writeFileSync(join(repoDir, "bonus", "extra.c"), "int c;\n", "utf8");
-    writeFileSync(join(outsideDir, "secret.c"), "int d;\n", "utf8");
-    symlinkSync(join(outsideDir, "secret.c"), join(repoDir, "src", "escape.c"));
+
+    // Trap executable in a relative PATH entry: must be ignored
+    writeExecutable(relBinDir, "epiclang", "echo RELATIVE_TRAP; exit 9");
 
     const before = snapshotTree(repoDir);
 
-    writeExecutable(
+    writeCheckingEpiclang(
       binDir,
-      "epiclang",
       [
         `echo "$*" >> "${logDir}/args.log"`,
+        `echo "$PATH" >> "${logDir}/path.log"`,
         `if [ -n "$SUPER_SECRET" ]; then echo "LEAKED" >> "${logDir}/env.log"; fi`,
-        'echo "src/main.c:4:12: warning: [Banana] [Major] too many arguments (C-F5)" >&2',
-        'echo "src/main.c:9:1: note: clang note ignored" >&2',
+        'for a in "$@"; do',
+        '  case "$a" in',
+        '    *probe*) echo "probe.c:1:81: warning: [Banana] [Minor] line too long (C-F3)" >&2; exit 0 ;;',
+        '    ./src/-demo.c) echo "src/-demo.c:4:12: warning: [Banana] [Major] too many arguments (C-F5)" >&2; echo "src/-demo.c:9:1: note: clang note ignored" >&2; exit 0 ;;',
+        "  esac",
+        "done",
         "exit 0",
       ].join("\n"),
     );
 
     const client = await connectInMemory(
       {
-        env: { PATH: binDir, HOME: "/tmp", SUPER_SECRET: "DO-NOT-PASS" },
+        env: {
+          PATH: `.:relative/bin::${binDir}`,
+          HOME: "/tmp",
+          SUPER_SECRET: "DO-NOT-PASS",
+        },
         pluginSearchPaths: [pluginDir],
       },
       cleanups,
@@ -288,9 +503,10 @@ describe("epihub-style-mcp server", () => {
     );
     expect(res.status).toBe("ok");
     expect(res.filesChecked).toBe(1);
+    expect(res.filesFailed).toBe(0);
     expect(res.violations).toEqual([
       {
-        file: "src/main.c",
+        file: "src/-demo.c",
         line: 4,
         column: 12,
         severity: "Major",
@@ -303,58 +519,106 @@ describe("epihub-style-mcp server", () => {
     expect(snapshotTree(repoDir)).toEqual(before);
 
     const argsLog = readFileSync(join(logDir, "args.log"), "utf8");
-    expect(argsLog).toContain("src/main.c");
+    expect(argsLog).toContain("./src/-demo.c");
     expect(argsLog).not.toContain("ignored.c");
     expect(argsLog).not.toContain("test_a.c");
     expect(argsLog).not.toContain("extra.c");
     expect(argsLog).not.toContain("escape.c");
+
+    const childPathLog = readFileSync(join(logDir, "path.log"), "utf8");
+    expect(childPathLog).not.toContain("relative/bin");
     expect(() => readFileSync(join(logDir, "env.log"), "utf8")).toThrow();
   });
 
-  it("bounds command timeout and excessive output without crashing", async () => {
+  it("kills process group (including SIGTERM-ignoring and grandchild processes) and enforces global budgets (B5)", async () => {
     const binDir = makeTempDir("epihub-style-bin-");
+    const pluginDir = makeTempDir("epihub-style-plug-");
     const repoDir = makeTempDir("epihub-style-repo-");
-    tempDirs.push(binDir, repoDir);
+    const pidDir = makeTempDir("epihub-style-pid-");
+    tempDirs.push(binDir, pluginDir, repoDir, pidDir);
 
+    // 1. Process ignoring SIGTERM + spawning a grandchild
     writeExecutable(
       binDir,
       "banana-check-repo",
-      `exec "${process.execPath}" -e "setTimeout(() => {}, 2000)"`,
+      `exec "${process.execPath}" -e '
+        const { spawn } = require("node:child_process");
+        const { writeFileSync } = require("node:fs");
+        process.on("SIGTERM", () => {});
+        const child = spawn("${process.execPath}", ["-e", "setTimeout(() => {}, 10000)"], { stdio: "ignore" });
+        writeFileSync("${pidDir}/grandchild.pid", String(child.pid));
+        setTimeout(() => {}, 10000);
+      '`,
     );
+
     const timeoutClient = await connectInMemory(
-      { env: { PATH: binDir, HOME: "/tmp" }, timeoutMs: 150 },
+      { env: { PATH: binDir, HOME: "/tmp" }, repoTimeoutMs: 250 },
       cleanups,
     );
+    const start = Date.now();
     const timeoutRes = parseToolJson(
       await timeoutClient.callTool({ name: "style_check_repo", arguments: { path: repoDir } }),
     );
-    expect(timeoutRes.status).toBe("error");
-    expect(String(timeoutRes.message)).toContain("délai dépassé");
+    const elapsed = Date.now() - start;
+    expect(elapsed).toBeLessThan(1500);
+    expect(timeoutRes.status).toBe("incomplete");
+    expect(timeoutRes.timedOut).toBe(true);
 
-    writeExecutable(
+    const grandchildPid = Number(readFileSync(join(pidDir, "grandchild.pid"), "utf8"));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(() => process.kill(grandchildPid, 0)).toThrow();
+
+    // 2. Cumulative output budget across multiple files in style_check_code
+    writeFileSync(join(pluginDir, "epiclang-plugin-banana.so"), "", "utf8");
+    writeFileSync(join(repoDir, "a.c"), "int a(void) { return 0; }\n", "utf8");
+    writeFileSync(join(repoDir, "b.c"), "int b(void) { return 0; }\n", "utf8");
+    writeFileSync(join(repoDir, "c.c"), "int c(void) { return 0; }\n", "utf8");
+
+    writeCheckingEpiclang(
       binDir,
-      "banana-check-repo",
-      `exec "${process.execPath}" -e "process.stdout.write('A'.repeat(4096)); process.exit(1);"`,
+      `exec "${process.execPath}" -e '
+        if (process.argv.slice(1).some(a => a.includes("probe"))) {
+          process.stderr.write("probe.c:1:81: warning: [Banana] [Minor] line too long (C-F3)\\n");
+          process.exit(0);
+        }
+        process.stderr.write("X".repeat(200) + "\\n");
+        process.exit(0);
+      ' -- "$@"`,
     );
-    const overflowClient = await connectInMemory(
-      { env: { PATH: binDir, HOME: "/tmp" }, maxOutputBytes: 256 },
+
+    const budgetClient = await connectInMemory(
+      {
+        env: { PATH: binDir, HOME: "/tmp" },
+        pluginSearchPaths: [pluginDir],
+        maxOutputBytes: 350,
+      },
       cleanups,
     );
-    const overflowRes = parseToolJson(
-      await overflowClient.callTool({ name: "style_check_repo", arguments: { path: repoDir } }),
+    const budgetRes = parseToolJson(
+      await budgetClient.callTool({ name: "style_check_code", arguments: { path: repoDir } }),
     );
-    expect(overflowRes.status).toBe("error");
-    expect(String(overflowRes.message)).toContain("sortie trop longue");
+    expect(budgetRes.status).toBe("incomplete");
+    expect(budgetRes.outputTruncated).toBe(true);
   });
 
-  it("works end-to-end over stdio transport (tools/list and style_status)", async () => {
+  it("works end-to-end over stdio transport with fictive PATH and exact style_check_repo response (S1)", async () => {
+    const binDir = makeTempDir("epihub-style-stdio-bin-");
+    const repoDir = makeTempDir("epihub-style-stdio-repo-");
+    tempDirs.push(binDir, repoDir);
+
+    writeCheckingBananaRepo(
+      binDir,
+      repoDir,
+      'echo "./bin_file: [Banana] [Major] unwanted binary file (C-O1)"\nexit 1',
+    );
+
     const client = new Client({ name: "stdio-e2e-client", version: "0.1.0" });
     const transport = new StdioClientTransport({
       command: process.execPath,
       args: [resolve("src/connectors/style/server.ts")],
       env: {
-        PATH: process.env.PATH ?? "",
-        HOME: process.env.HOME ?? "",
+        PATH: binDir,
+        HOME: process.env.HOME ?? "/tmp",
       },
       stderr: "pipe",
     });
@@ -373,10 +637,26 @@ describe("epihub-style-mcp server", () => {
       expect(tool.annotations?.readOnlyHint).toBe(true);
     }
 
-    const statusRes = parseToolJson(
-      await client.callTool({ name: "style_status", arguments: {} }),
+    const repoRes = parseToolJson(
+      await client.callTool({ name: "style_check_repo", arguments: { path: repoDir } }),
     );
-    expect(typeof statusRes.ready).toBe("boolean");
-    expect(statusRes.installed).toBeDefined();
+    expect(repoRes).toEqual({
+      status: "ok",
+      violations: [
+        {
+          file: "bin_file",
+          severity: "Major",
+          message: "unwanted binary file",
+          rule: "C-O1",
+        },
+      ],
+      summary: {
+        Fatal: 0,
+        Major: 1,
+        Minor: 0,
+        Info: 0,
+        total: 1,
+      },
+    });
   });
 });

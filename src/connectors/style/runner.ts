@@ -1,11 +1,16 @@
 /**
  * Filesystem and process execution helpers for the Banana coding style connector.
- * Enforces path containment, minimal child environment, no shell, timeouts, and output caps.
+ * Enforces path containment, minimal child environment (absolute PATH entries only),
+ * no shell, detached process-group termination on timeout/overflow, and output caps.
+ *
+ * Security limit: banana-check-repo and epiclang subprocesses are not OS-sandboxed
+ * (no external dependency allowed); they are restricted to PATH+HOME, cwd=repoRoot,
+ * -o /dev/null, and strict realpath checks on collected files and include/.
  */
 
-import { execFile } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { constants } from "node:fs";
-import { access, readdir, realpath, stat } from "node:fs/promises";
+import { access, lstat, readdir, realpath, stat } from "node:fs/promises";
 import { delimiter, isAbsolute, join, relative, sep } from "node:path";
 
 export const DEFAULT_PLUGIN_SEARCH_PATHS = [
@@ -14,7 +19,8 @@ export const DEFAULT_PLUGIN_SEARCH_PATHS = [
 ] as const;
 
 export const DEFAULT_PLUGIN_FILENAME = "epiclang-plugin-banana.so";
-export const DEFAULT_TIMEOUT_MS = 30_000;
+export const DEFAULT_REPO_TIMEOUT_MS = 30_000;
+export const DEFAULT_CODE_TIMEOUT_MS = 120_000;
 export const DEFAULT_MAX_OUTPUT_BYTES = 512 * 1024;
 export const DEFAULT_MAX_FILES = 500;
 
@@ -29,40 +35,45 @@ export class StyleConnectorError extends Error {
 
 export function buildChildEnv(parentEnv: NodeJS.ProcessEnv): Record<string, string> {
   const env: Record<string, string> = {};
-  if (parentEnv.PATH !== undefined) env.PATH = parentEnv.PATH;
+  if (parentEnv.PATH !== undefined) {
+    const absEntries = parentEnv.PATH.split(delimiter).filter(
+      (entry) => entry.length > 0 && isAbsolute(entry),
+    );
+    env.PATH = absEntries.join(delimiter);
+  }
   if (parentEnv.HOME !== undefined) env.HOME = parentEnv.HOME;
   return env;
 }
 
-export async function findExecutableOnPath(
+export async function resolveExecutableOnPath(
   command: string,
   pathEnv: string | undefined,
-): Promise<boolean> {
-  if (!command) return false;
+): Promise<string | null> {
+  if (!command) return null;
   if (isAbsolute(command)) {
     try {
       const st = await stat(command);
-      if (!st.isFile()) return false;
+      if (!st.isFile()) return null;
       await access(command, constants.X_OK);
-      return true;
+      return command;
     } catch {
-      return false;
+      return null;
     }
   }
-  if (!pathEnv) return false;
+  if (!pathEnv) return null;
   for (const dir of pathEnv.split(delimiter)) {
-    if (!dir) continue;
+    if (!dir || !isAbsolute(dir)) continue;
     const candidate = join(dir, command);
     try {
       const st = await stat(candidate);
       if (!st.isFile()) continue;
       await access(candidate, constants.X_OK);
-      return true;
+      return candidate;
     } catch {
       continue;
     }
   }
-  return false;
+  return null;
 }
 
 export async function findPlugin(
@@ -109,6 +120,28 @@ function isInsideRoot(candidateRealPath: string, rootRealPath: string): boolean 
   return candidateRealPath.startsWith(prefix);
 }
 
+export async function resolveIncludeDir(repoRoot: string): Promise<string | null> {
+  const includePath = join(repoRoot, "include");
+  try {
+    await lstat(includePath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return null;
+    }
+    throw new StyleConnectorError("Le dossier include est inaccessible.");
+  }
+  let resolved: string;
+  try {
+    resolved = await realpath(includePath);
+  } catch {
+    throw new StyleConnectorError("Le dossier include est inaccessible.");
+  }
+  if (!isInsideRoot(resolved, repoRoot)) {
+    throw new StyleConnectorError("Le dossier include pointe hors du dépôt.");
+  }
+  return resolved;
+}
+
 export async function collectCFiles(
   repoRoot: string,
   maxFiles = DEFAULT_MAX_FILES,
@@ -132,9 +165,11 @@ export async function collectCFiles(
         try {
           resolved = await realpath(fullPath);
         } catch {
-          continue;
+          throw new StyleConnectorError("Un lien symbolique du dépôt est cassé ou inaccessible.");
         }
-        if (!isInsideRoot(resolved, repoRoot)) continue;
+        if (!isInsideRoot(resolved, repoRoot)) {
+          throw new StyleConnectorError("Un lien symbolique pointe hors du dépôt.");
+        }
         let st;
         try {
           st = await stat(resolved);
@@ -163,7 +198,9 @@ export async function collectCFiles(
         } catch {
           continue;
         }
-        if (!isInsideRoot(resolvedDir, repoRoot)) continue;
+        if (!isInsideRoot(resolvedDir, repoRoot)) {
+          throw new StyleConnectorError("Un dossier du dépôt pointe hors du dépôt.");
+        }
         if (!visitedDirs.has(resolvedDir)) {
           visitedDirs.add(resolvedDir);
           await walk(resolvedDir);
@@ -189,14 +226,29 @@ export interface CommandResult {
   exitCode: number | null;
   stdout: string;
   stderr: string;
+  bytesRead: number;
   timedOut: boolean;
   outputTruncated: boolean;
   notFound: boolean;
-  errorMessage?: string;
 }
 
-export async function runBoundedExecFile(
-  command: string,
+function killProcessGroup(child: ChildProcess, sig: NodeJS.Signals): void {
+  if (!child.pid) return;
+  try {
+    process.kill(-child.pid, sig);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ESRCH") {
+      try {
+        child.kill(sig);
+      } catch {
+        // Ignore already exited
+      }
+    }
+  }
+}
+
+export async function runBoundedSpawn(
+  executablePath: string,
   args: readonly string[],
   options: {
     cwd: string;
@@ -207,99 +259,97 @@ export async function runBoundedExecFile(
   },
 ): Promise<CommandResult> {
   return new Promise((resolvePromise) => {
-    execFile(
-      command,
-      [...args],
-      {
-        cwd: options.cwd,
-        env: options.env,
-        timeout: options.timeoutMs,
-        maxBuffer: options.maxOutputBytes,
-        encoding: "utf8",
-        signal: options.signal,
-      },
-      (error, stdout, stderr) => {
-        if (!error) {
-          resolvePromise({
-            exitCode: 0,
-            stdout: stdout ?? "",
-            stderr: stderr ?? "",
-            timedOut: false,
-            outputTruncated: false,
-            notFound: false,
-          });
-          return;
+    const child = spawn(executablePath, [...args], {
+      cwd: options.cwd,
+      env: options.env,
+      detached: true,
+      shell: false,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let bytesRead = 0;
+    let timedOut = false;
+    let outputTruncated = false;
+    let notFound = false;
+    let settled = false;
+    let killEscalationTimer: ReturnType<typeof setTimeout> | undefined;
+
+    function triggerKill(): void {
+      killProcessGroup(child, "SIGTERM");
+      if (!killEscalationTimer) {
+        killEscalationTimer = setTimeout(() => {
+          killProcessGroup(child, "SIGKILL");
+        }, 100);
+      }
+    }
+
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      triggerKill();
+    }, Math.max(1, options.timeoutMs));
+
+    function onAbort(): void {
+      timedOut = true;
+      triggerKill();
+    }
+
+    if (options.signal) {
+      if (options.signal.aborted) {
+        onAbort();
+      } else {
+        options.signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+
+    function appendChunk(target: Buffer[], chunk: Buffer): void {
+      if (outputTruncated) return;
+      const remaining = options.maxOutputBytes - bytesRead;
+      if (chunk.length > remaining) {
+        if (remaining > 0) {
+          target.push(chunk.subarray(0, remaining));
+          bytesRead += remaining;
         }
+        outputTruncated = true;
+        triggerKill();
+        return;
+      }
+      target.push(chunk);
+      bytesRead += chunk.length;
+    }
 
-        const err = error as NodeJS.ErrnoException & {
-          killed?: boolean;
-          signal?: string | null;
-          code?: string | number;
-        };
+    child.stdout?.on("data", (chunk: Buffer) => appendChunk(stdoutChunks, chunk));
+    child.stderr?.on("data", (chunk: Buffer) => appendChunk(stderrChunks, chunk));
 
-        if (err.code === "ENOENT") {
-          resolvePromise({
-            exitCode: null,
-            stdout: stdout ?? "",
-            stderr: stderr ?? "",
-            timedOut: false,
-            outputTruncated: false,
-            notFound: true,
-          });
-          return;
-        }
+    function finish(exitCode: number | null): void {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutTimer);
+      if (killEscalationTimer) clearTimeout(killEscalationTimer);
+      if (options.signal) options.signal.removeEventListener("abort", onAbort);
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      resolvePromise({
+        exitCode,
+        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+        stderr: Buffer.concat(stderrChunks).toString("utf8"),
+        bytesRead,
+        timedOut,
+        outputTruncated,
+        notFound,
+      });
+    }
 
-        if (
-          err.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ||
-          err.code === "ERR_CHILD_PROCESS_MAX_BUFFER" ||
-          err.message?.includes("maxBuffer")
-        ) {
-          resolvePromise({
-            exitCode: null,
-            stdout: stdout ?? "",
-            stderr: stderr ?? "",
-            timedOut: false,
-            outputTruncated: true,
-            notFound: false,
-          });
-          return;
-        }
+    child.once("error", (err: NodeJS.ErrnoException) => {
+      if (err.code === "ENOENT") {
+        notFound = true;
+      }
+      finish(null);
+    });
 
-        if (err.killed || err.signal === "SIGTERM" || err.signal === "SIGKILL") {
-          resolvePromise({
-            exitCode: null,
-            stdout: stdout ?? "",
-            stderr: stderr ?? "",
-            timedOut: true,
-            outputTruncated: false,
-            notFound: false,
-          });
-          return;
-        }
-
-        const rawCode: unknown = err.code;
-        if (typeof rawCode === "number") {
-          resolvePromise({
-            exitCode: rawCode,
-            stdout: stdout ?? "",
-            stderr: stderr ?? "",
-            timedOut: false,
-            outputTruncated: false,
-            notFound: false,
-          });
-          return;
-        }
-
-        resolvePromise({
-          exitCode: null,
-          stdout: stdout ?? "",
-          stderr: stderr ?? "",
-          timedOut: false,
-          outputTruncated: false,
-          notFound: false,
-          errorMessage: err.message,
-        });
-      },
-    );
+    child.once("close", (code) => {
+      finish(code);
+    });
   });
 }

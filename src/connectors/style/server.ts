@@ -4,6 +4,8 @@
  * Exposes: style_status, style_check_repo, style_check_code.
  */
 
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -20,15 +22,17 @@ import {
 import {
   buildChildEnv,
   collectCFiles,
+  DEFAULT_CODE_TIMEOUT_MS,
   DEFAULT_MAX_FILES,
   DEFAULT_MAX_OUTPUT_BYTES,
   DEFAULT_PLUGIN_FILENAME,
   DEFAULT_PLUGIN_SEARCH_PATHS,
-  DEFAULT_TIMEOUT_MS,
-  findExecutableOnPath,
+  DEFAULT_REPO_TIMEOUT_MS,
   findPlugin,
+  resolveExecutableOnPath,
+  resolveIncludeDir,
   resolveRepoDir,
-  runBoundedExecFile,
+  runBoundedSpawn,
   StyleConnectorError,
 } from "./runner.ts";
 
@@ -39,9 +43,15 @@ export interface StyleMcpServerOptions {
   pluginFilename?: string;
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
+  repoTimeoutMs?: number;
+  codeTimeoutMs?: number;
   maxOutputBytes?: number;
   maxFiles?: number;
 }
+
+const PLUGIN_NOT_LOADED_LABEL = "plug-in Banana non chargé par epiclang";
+const PROBE_C_CONTENT =
+  "int main(void) { int very_long_variable_name_exceeding_eighty_columns_for_banana_probe = 0; return very_long_variable_name_exceeding_eighty_columns_for_banana_probe; }\n";
 
 function okJson(data: unknown) {
   return {
@@ -49,15 +59,11 @@ function okJson(data: unknown) {
   };
 }
 
-function errorResult(err: unknown) {
-  const message =
-    err instanceof StyleConnectorError
-      ? err.message
-      : "Erreur interne du connecteur style.";
-  return {
-    isError: true,
-    content: [{ type: "text" as const, text: sanitizeText(message) }],
-  };
+function errorPayload(message: string) {
+  return okJson({
+    status: "error",
+    message: sanitizeText(message),
+  });
 }
 
 export function createStyleMcpServer(options: StyleMcpServerOptions = {}): McpServer {
@@ -66,23 +72,72 @@ export function createStyleMcpServer(options: StyleMcpServerOptions = {}): McpSe
   const pluginSearchPaths = options.pluginSearchPaths ?? DEFAULT_PLUGIN_SEARCH_PATHS;
   const pluginFilename = options.pluginFilename ?? DEFAULT_PLUGIN_FILENAME;
   const parentEnv = options.env ?? process.env;
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const repoTimeoutMs = options.repoTimeoutMs ?? options.timeoutMs ?? DEFAULT_REPO_TIMEOUT_MS;
+  const codeTimeoutMs = options.codeTimeoutMs ?? options.timeoutMs ?? DEFAULT_CODE_TIMEOUT_MS;
   const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
   const maxFiles = options.maxFiles ?? DEFAULT_MAX_FILES;
 
+  let cachedProbe: { epiclangPath: string; loaded: boolean } | undefined;
+
+  async function probePlugin(epiclangPath: string): Promise<boolean> {
+    if (cachedProbe && cachedProbe.epiclangPath === epiclangPath) {
+      return cachedProbe.loaded;
+    }
+    const probeDir = await mkdtemp(join(tmpdir(), "epihub-style-probe-"));
+    try {
+      await writeFile(join(probeDir, "probe.c"), PROBE_C_CONTENT, "utf8");
+      const result = await runBoundedSpawn(
+        epiclangPath,
+        ["-c", "-o", "/dev/null", "-fno-color-diagnostics", "./probe.c"],
+        {
+          cwd: probeDir,
+          env: buildChildEnv(parentEnv),
+          timeoutMs: 10_000,
+          maxOutputBytes: 64 * 1024,
+        },
+      );
+      if (result.notFound || result.timedOut) {
+        cachedProbe = { epiclangPath, loaded: false };
+        return false;
+      }
+      const parsed = parseCodeOutput(`${result.stderr}\n${result.stdout}`, probeDir);
+      const loaded = parsed.violations.length > 0;
+      cachedProbe = { epiclangPath, loaded };
+      return loaded;
+    } finally {
+      await rm(probeDir, { recursive: true, force: true });
+    }
+  }
+
   async function inspectInstallation() {
-    const [epiclang, plugin, bananaCheckRepo] = await Promise.all([
-      findExecutableOnPath(epiclangCommand, parentEnv.PATH),
+    const [epiclangPath, hasPluginFile, bananaPath] = await Promise.all([
+      resolveExecutableOnPath(epiclangCommand, parentEnv.PATH),
       findPlugin(pluginSearchPaths, pluginFilename),
-      findExecutableOnPath(bananaCheckRepoCommand, parentEnv.PATH),
+      resolveExecutableOnPath(bananaCheckRepoCommand, parentEnv.PATH),
     ]);
+
+    const epiclang = epiclangPath !== null;
+    const bananaCheckRepo = bananaPath !== null;
+    let plugin = hasPluginFile;
     const missing: string[] = [];
+
     if (!epiclang) missing.push("epiclang");
-    if (!plugin) missing.push(pluginFilename);
+    if (!hasPluginFile) {
+      missing.push(pluginFilename);
+    } else if (epiclangPath) {
+      const loaded = await probePlugin(epiclangPath);
+      if (!loaded) {
+        plugin = false;
+        missing.push(PLUGIN_NOT_LOADED_LABEL);
+      }
+    }
     if (!bananaCheckRepo) missing.push("banana-check-repo");
+
     return {
       installed: { epiclang, plugin, bananaCheckRepo },
       missing,
+      epiclangPath,
+      bananaPath,
     };
   }
 
@@ -95,7 +150,7 @@ export function createStyleMcpServer(options: StyleMcpServerOptions = {}): McpSe
     "style_status",
     {
       description:
-        "Vérifie si epiclang, le plug-in epiclang-plugin-banana.so et banana-check-repo sont installés sur la machine.",
+        "Vérifie si epiclang, le plug-in epiclang-plugin-banana.so (chargé par epiclang) et banana-check-repo sont installés sur la machine.",
       annotations: { readOnlyHint: true },
     },
     async () => {
@@ -123,8 +178,8 @@ export function createStyleMcpServer(options: StyleMcpServerOptions = {}): McpSe
     async ({ path: inputPath }, extra) => {
       try {
         const repoRoot = await resolveRepoDir(inputPath);
-        const hasCmd = await findExecutableOnPath(bananaCheckRepoCommand, parentEnv.PATH);
-        if (!hasCmd) {
+        const bananaPath = await resolveExecutableOnPath(bananaCheckRepoCommand, parentEnv.PATH);
+        if (!bananaPath) {
           const missing = ["banana-check-repo"];
           return okJson({
             status: "not_installed",
@@ -134,10 +189,10 @@ export function createStyleMcpServer(options: StyleMcpServerOptions = {}): McpSe
           });
         }
 
-        const result = await runBoundedExecFile(bananaCheckRepoCommand, [], {
+        const result = await runBoundedSpawn(bananaPath, [], {
           cwd: repoRoot,
           env: buildChildEnv(parentEnv),
-          timeoutMs,
+          timeoutMs: repoTimeoutMs,
           maxOutputBytes,
           signal: extra.signal,
         });
@@ -153,34 +208,37 @@ export function createStyleMcpServer(options: StyleMcpServerOptions = {}): McpSe
         }
         if (result.timedOut) {
           return okJson({
-            status: "error",
-            message: `délai dépassé (${timeoutMs} ms) lors de l'exécution de banana-check-repo.`,
+            status: "incomplete",
+            timedOut: true,
+            message: "délai dépassé lors de l'exécution de banana-check-repo.",
           });
         }
         if (result.outputTruncated) {
           return okJson({
-            status: "error",
-            message: `sortie trop longue, bornée à ${maxOutputBytes} octets.`,
+            status: "incomplete",
+            outputTruncated: true,
+            message: "sortie trop longue lors de l'exécution de banana-check-repo.",
           });
         }
         if (result.exitCode !== 0 && result.exitCode !== 1) {
-          return okJson({
-            status: "error",
-            message: sanitizeText(
-              result.errorMessage ??
-                `banana-check-repo a échoué (code ${result.exitCode ?? "inconnu"}).`,
-            ),
-          });
+          return errorPayload("banana-check-repo a échoué.");
         }
 
-        const parsed = parseRepoOutput(`${result.stdout}\n${result.stderr}`);
+        const parsed = parseRepoOutput(`${result.stdout}\n${result.stderr}`, repoRoot);
+        if (result.exitCode === 1 && parsed.violations.length === 0) {
+          return errorPayload("banana-check-repo a échoué sans produire de diagnostic reconnu.");
+        }
+
         return okJson({
           status: "ok",
           violations: parsed.violations,
           summary: parsed.summary,
         });
       } catch (err) {
-        return errorResult(err);
+        if (err instanceof StyleConnectorError) {
+          return errorPayload(err.message);
+        }
+        return errorPayload("Erreur interne du connecteur style.");
       }
     },
   );
@@ -198,14 +256,14 @@ export function createStyleMcpServer(options: StyleMcpServerOptions = {}): McpSe
     async ({ path: inputPath }, extra) => {
       try {
         const repoRoot = await resolveRepoDir(inputPath);
-        const [hasEpiclang, hasPlugin] = await Promise.all([
-          findExecutableOnPath(epiclangCommand, parentEnv.PATH),
+        const [epiclangPath, hasPluginFile] = await Promise.all([
+          resolveExecutableOnPath(epiclangCommand, parentEnv.PATH),
           findPlugin(pluginSearchPaths, pluginFilename),
         ]);
 
         const missing: string[] = [];
-        if (!hasEpiclang) missing.push("epiclang");
-        if (!hasPlugin) missing.push(pluginFilename);
+        if (!epiclangPath) missing.push("epiclang");
+        if (!hasPluginFile) missing.push(pluginFilename);
         if (missing.length > 0) {
           return okJson({
             status: "not_installed",
@@ -215,24 +273,60 @@ export function createStyleMcpServer(options: StyleMcpServerOptions = {}): McpSe
           });
         }
 
+        const loaded = await probePlugin(epiclangPath!);
+        if (!loaded) {
+          const probeMissing = [PLUGIN_NOT_LOADED_LABEL];
+          return okJson({
+            status: "not_installed",
+            missing: probeMissing,
+            message: `non installé : ${PLUGIN_NOT_LOADED_LABEL}.`,
+            instructions: buildInstallInstructions(probeMissing),
+          });
+        }
+
+        const includeRealPath = await resolveIncludeDir(repoRoot);
         const { files, truncated: filesTruncated } = await collectCFiles(repoRoot, maxFiles);
-        const includeArg = `-I${join(repoRoot, "include")}`;
         const childEnv = buildChildEnv(parentEnv);
         const allViolations: CodeViolation[] = [];
+        const failedFiles: Array<{ file: string; reason: string }> = [];
         let otherDiagnosticsCount = 0;
+        let filesChecked = 0;
+        let remainingBytes = maxOutputBytes;
+        const deadline = Date.now() + codeTimeoutMs;
 
         for (const relFile of files) {
-          const result = await runBoundedExecFile(
-            epiclangCommand,
-            ["-c", "-o", "/dev/null", "-fno-color-diagnostics", includeArg, relFile],
-            {
-              cwd: repoRoot,
-              env: childEnv,
-              timeoutMs,
-              maxOutputBytes,
-              signal: extra.signal,
-            },
-          );
+          const remainingMs = deadline - Date.now();
+          if (remainingMs <= 0) {
+            return okJson({
+              status: "incomplete",
+              timedOut: true,
+              message: "délai global dépassé lors de l'analyse.",
+              filesChecked,
+              filesFailed: failedFiles.length,
+              failedFiles,
+              filesTruncated,
+              violations: allViolations,
+              summary: summarizeSeverities(allViolations),
+              otherDiagnosticsCount,
+            });
+          }
+
+          const args = [
+            "-c",
+            "-o",
+            "/dev/null",
+            "-fno-color-diagnostics",
+            ...(includeRealPath ? [`-I${includeRealPath}`] : []),
+            `./${relFile}`,
+          ];
+
+          const result = await runBoundedSpawn(epiclangPath!, args, {
+            cwd: repoRoot,
+            env: childEnv,
+            timeoutMs: remainingMs,
+            maxOutputBytes: Math.max(1, remainingBytes),
+            signal: extra.signal,
+          });
 
           if (result.notFound) {
             return okJson({
@@ -242,34 +336,63 @@ export function createStyleMcpServer(options: StyleMcpServerOptions = {}): McpSe
               instructions: buildInstallInstructions(["epiclang"]),
             });
           }
+
+          remainingBytes -= result.bytesRead;
+
           if (result.timedOut) {
             return okJson({
-              status: "error",
-              message: `délai dépassé (${timeoutMs} ms) lors de l'analyse de ${sanitizeText(relFile)}.`,
-            });
-          }
-          if (result.outputTruncated) {
-            return okJson({
-              status: "error",
-              message: `sortie trop longue, bornée à ${maxOutputBytes} octets.`,
+              status: "incomplete",
+              timedOut: true,
+              message: "délai global dépassé lors de l'analyse.",
+              filesChecked,
+              filesFailed: failedFiles.length,
+              failedFiles,
+              filesTruncated,
+              violations: allViolations,
+              summary: summarizeSeverities(allViolations),
+              otherDiagnosticsCount,
             });
           }
 
+          if (result.outputTruncated || remainingBytes <= 0) {
+            return okJson({
+              status: "incomplete",
+              outputTruncated: true,
+              message: "sortie cumulée trop longue lors de l'analyse.",
+              filesChecked,
+              filesFailed: failedFiles.length,
+              failedFiles,
+              filesTruncated,
+              violations: allViolations,
+              summary: summarizeSeverities(allViolations),
+              otherDiagnosticsCount,
+            });
+          }
+
+          filesChecked += 1;
           const parsed = parseCodeOutput(`${result.stderr}\n${result.stdout}`, repoRoot);
           allViolations.push(...parsed.violations);
           otherDiagnosticsCount += parsed.otherDiagnosticsCount;
+          if (result.exitCode !== 0 || parsed.hasClangError) {
+            failedFiles.push({ file: relFile, reason: "échec de compilation" });
+          }
         }
 
         return okJson({
-          status: "ok",
-          filesChecked: files.length,
+          status: failedFiles.length > 0 ? "incomplete" : "ok",
+          filesChecked,
+          filesFailed: failedFiles.length,
+          failedFiles,
           filesTruncated,
           violations: allViolations,
           summary: summarizeSeverities(allViolations),
           otherDiagnosticsCount,
         });
       } catch (err) {
-        return errorResult(err);
+        if (err instanceof StyleConnectorError) {
+          return errorPayload(err.message);
+        }
+        return errorPayload("Erreur interne du connecteur style.");
       }
     },
   );

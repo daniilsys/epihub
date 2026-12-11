@@ -50,12 +50,12 @@ Ne pas les proposer sans qu'on le demande.
 - Commits au format Conventional Commits (`feat: ...`, `fix: ...`, `test: ...`), au nom de Daniil, sans mention d'IA.
 - Pour chaque changement : un test qui échoue d'abord (montrer la sortie), puis le code, puis `npm test` en entier.
 - Mode plan avant tout changement de structure.
-- Seul l'humain fusionne dans `main`, après relecture du diff.
+- Seul l'humain fusionne dans `main`, après relecture du diff. Exception décidée le 11/12 : l'orchestrateur peut fusionner les PR dont la CI est verte et que le relecteur a passées ; les agents codeurs ne fusionnent jamais.
 - Priorités : 1. des tests rouges sur `main` se réparent avant tout ; 2. l'étape en cours de la roadmap ; 3. le reste.
 
 ## Outils : quand les utiliser
 
-- Après toute modification de code, avant la PR : lancer l'agent `relecteur` et traiter ses remarques (ou expliquer le refus dans la PR).
+- Après toute modification de code, avant la PR : lancer l'agent `relecteur` et traiter ses remarques (ou expliquer le refus dans la PR). Le relecteur n'est jamais le modèle qui a écrit le code.
 - Pour démarrer une étape de la roadmap : skill `nouvelle-etape`.
 - Hook `garde-git` (PreToolUse sur Bash) : bloque push vers `main`, push forcé, merge dans `main`, lecture de `.env` et des fichiers de `~/.config/*/` qui contiennent des jetons.
 - Une consigne donnée deux fois dans la conversation est écrite ici, section Décisions, avec sa date.
@@ -107,3 +107,7 @@ Ne pas les proposer sans qu'on le demande.
 - 11/12 : Teams en processus séparé, la CLI ne touche jamais un jeton (origine : relecture du cadrage, frontière du secret incohérente avec un serveur interne).
 - 11/12 : `brief` sans modèle : moins de données perso envoyées, sortie testable (origine : relecture du cadrage, données envoyées au modèle).
 - 11/12 : pas de `tsx` ni de build, Node 26 exécute le TypeScript ; CI GitHub Actions (`npm run typecheck` puis `npm test`) sur chaque PR (origine : mise en place du socle, une dépendance de moins).
+- 11/12 : l'orchestrateur fusionne lui-même, en merge commit, après CI verte et relecteur ; le hook bloquant `gh pr merge` dans sa session, il passe par l'API GitHub, avec l'accord de Daniil (origine : Daniil, "merge toi même", pour tenir les 3 h ; écart assumé avec le sujet, à discuter dans la rétro).
+- 11/12 : la CI `test` est un check obligatoire sur `main` (origine : orchestrateur, après la fusion du socle).
+- 11/12 : le hook garde-git est un filet au mieux, pas une frontière de sécurité ; en cas de doute il refuse ; la vraie barrière est la protection GitHub (origine : deux relectures du hook qui trouvaient toujours un contournement de plus).
+- 11/12 : le relecteur n'est jamais le modèle qui a écrit le code (GPT relit Gemini et inversement) (origine : orchestrateur, regard vraiment neuf).

@@ -69,6 +69,34 @@ class Blocks(unittest.TestCase):
         self.assertIsNone(self.blocked("gh pr create --fill", transcript=t.name))
 
 
+class EffectiveDirectory(unittest.TestCase):
+    """The branch is checked where the command runs (cd, git -C), not in the session cwd.
+
+    Found 11/12: `cd ../worktree && git commit` was blocked because the session sat on main.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.main = make_repo("main")
+        cls.feature = make_repo("feature/x")
+
+    def test_cd_into_feature_worktree_is_allowed(self):
+        self.assertIsNone(garde.verdict(f"cd {self.feature} && git commit -m 'x'", self.main, ""))
+
+    def test_git_dash_c_feature_is_allowed(self):
+        self.assertIsNone(garde.verdict(f"git -C {self.feature} commit -m 'x'", self.main, ""))
+
+    def test_cd_into_main_is_blocked(self):
+        self.assertIsNotNone(garde.verdict(f"cd {self.main} && git commit -m 'x'", self.feature, ""))
+
+    def test_git_dash_c_main_is_blocked(self):
+        self.assertIsNotNone(garde.verdict(f"git -C {self.main} push", self.feature, ""))
+
+    def test_relative_cd(self):
+        parent, name = os.path.split(self.feature)
+        self.assertIsNone(garde.verdict(f"cd {name} && git commit -m 'x'", parent, ""))
+
+
 class Allows(unittest.TestCase):
     """False positives the workshop warns about: they must pass."""
 

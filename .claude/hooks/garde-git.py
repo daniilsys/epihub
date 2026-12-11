@@ -12,6 +12,7 @@ Blocked:
 - review gate: `gh pr create` before the `relecteur` agent ran in this session.
 """
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -52,6 +53,21 @@ def strip_prefix(tokens):
     while i < len(tokens) and (re.match(r"^\w+=", tokens[i]) or tokens[i] in {"sudo", "command", "env", "time"}):
         i += 1
     return tokens[i:]
+
+
+def git_dir(tokens, cwd):
+    """Directory a git command acts on: the last `-C <dir>` resolved against cwd, else cwd."""
+    args, where = tokens[1:], cwd
+    while args and args[0].startswith("-"):
+        if args[0] == "-C" and len(args) > 1:
+            where = resolve(args[1], where)
+        args = args[2:] if args[0] in {"-C", "-c"} else args[1:]
+    return where
+
+
+def resolve(path, base):
+    path = os.path.expanduser(path)
+    return os.path.normpath(path if os.path.isabs(path) else os.path.join(base or os.getcwd(), path))
 
 
 def check_git(tokens, branch):
@@ -128,15 +144,18 @@ def verdict(command, cwd="", transcript_path=""):
     """Return a block reason, or None if the command may run."""
     if "--dangerously-skip-permissions" in command:
         return "le mode qui saute les permissions est interdit"
-    branch = None
+    here = cwd or os.getcwd()
     for segment in SEGMENT_SPLIT.split(command):
         tokens = strip_prefix(words(segment.strip()))
         if not tokens:
             continue
-        if tokens[0] == "git" and branch is None:
-            branch = current_branch(cwd)
+        if tokens[0] == "cd":
+            # follow `cd` so the branch is read where the next command runs
+            here = resolve(tokens[1], here) if len(tokens) > 1 else os.path.expanduser("~")
+            continue
+        branch = current_branch(git_dir(tokens, here)) if tokens[0] == "git" else ""
         reason = (
-            check_git(tokens, branch or "")
+            check_git(tokens, branch)
             or check_gh(tokens)
             or check_secret(tokens)
             or check_review_gate(tokens, transcript_path)

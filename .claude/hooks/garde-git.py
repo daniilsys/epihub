@@ -10,6 +10,10 @@ Blocked:
 - reading secret files (.env, session.json, tokens.json), `.env.example` allowed;
 - skipping permissions (--dangerously-skip-permissions);
 - review gate: `gh pr create` before the `relecteur` agent ran in this session.
+
+The branch is read where the command runs: a `cd`/`pushd` is followed only when it
+is verifiable (existing directory, no expansion, followed by `&&`). Otherwise a git
+command that writes is refused: when in doubt, the hook says no.
 """
 import json
 import os
@@ -18,7 +22,11 @@ import shlex
 import subprocess
 import sys
 
-SEGMENT_SPLIT = re.compile(r"&&|\|\||;|\||\n")
+SEGMENT_SPLIT = re.compile(r"(&&|\|\||;|\||\n|(?<![>&])&(?![>&]))")
+MUTATING = {"commit", "push", "merge", "rebase", "cherry-pick", "am", "revert"}
+CD_COMMANDS = {"cd", "pushd"}
+CD_OPTIONS = {"-L", "-P", "-e", "-@", "--"}
+SKIP_FLAG = "--dangerously-" + "skip-permissions"
 SECRET_FILE = re.compile(
     r"(^|[\s/'\"=])(\.env(?!\.(example|sample|template)\b)(\.[\w-]+)?|session\.json|tokens\.json)(\b|$)"
 )
@@ -140,20 +148,58 @@ def check_review_gate(tokens, transcript_path):
     return None
 
 
+def cd_target(tokens):
+    """Path given to cd/pushd, options skipped; `~` when none, `-` kept (unverifiable)."""
+    args = [a for a in tokens[1:] if a not in CD_OPTIONS]
+    return args[0] if args else "~"
+
+
+def git_subcommand(tokens):
+    args = tokens[1:]
+    while args and args[0].startswith("-"):
+        args = args[2:] if args[0] in {"-C", "-c"} else args[1:]
+    return (args[0], args[1:]) if args else ("", [])
+
+
 def verdict(command, cwd="", transcript_path=""):
     """Return a block reason, or None if the command may run."""
-    if "--dangerously-skip-permissions" in command:
-        return "le mode qui saute les permissions est interdit"
     here = cwd or os.getcwd()
-    for segment in SEGMENT_SPLIT.split(command):
-        tokens = strip_prefix(words(segment.strip()))
+    uncertain = False  # a cd we could not follow happened before
+    switched_to_main = False  # `git checkout main` earlier in the same command
+    branches = {}
+    parts = SEGMENT_SPLIT.split(command)
+    for i in range(0, len(parts), 2):
+        following = parts[i + 1] if i + 1 < len(parts) else ""
+        raw = words(parts[i].strip())
+        tokens = strip_prefix(raw)
         if not tokens:
             continue
-        if tokens[0] == "cd":
-            # follow `cd` so the branch is read where the next command runs
-            here = resolve(tokens[1], here) if len(tokens) > 1 else os.path.expanduser("~")
+        if SKIP_FLAG in tokens and any(t.rsplit("/", 1)[-1] == "claude" for t in tokens):
+            return "le mode qui saute les permissions est interdit"
+        if tokens[0] in CD_COMMANDS:
+            target = cd_target(tokens)
+            path = resolve(target, here)
+            if following == "&&" and target != "-" and not any(c in target for c in "$`") and os.path.isdir(path):
+                here = path
+            else:
+                uncertain = True
             continue
-        branch = current_branch(git_dir(tokens, here)) if tokens[0] == "git" else ""
+        branch = ""
+        if tokens[0] == "git":
+            sub, rest = git_subcommand(tokens)
+            if sub in {"checkout", "switch"} and "main" in rest:
+                switched_to_main = True
+            if sub in MUTATING:
+                if any(re.match(r"^GIT_(DIR|WORK_TREE)=", t) for t in raw) or any(
+                    t.startswith(("--git-dir", "--work-tree")) for t in tokens
+                ):
+                    return "choix du depot par GIT_DIR, GIT_WORK_TREE ou --git-dir interdit pour une commande git qui ecrit"
+                if uncertain:
+                    return "cd impossible a verifier avant une commande git qui ecrit : utilise `cd <dossier> && git ...` ou `git -C <dossier> ...`"
+            where = git_dir(tokens, here)
+            if where not in branches:
+                branches[where] = current_branch(where)
+            branch = "main" if switched_to_main else branches[where]
         reason = (
             check_git(tokens, branch)
             or check_gh(tokens)

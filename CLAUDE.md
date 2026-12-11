@@ -24,17 +24,17 @@ Ne pas les proposer sans qu'on le demande.
 
 ## Contraintes techniques
 
-- Langage : TypeScript strict, Node 22 ou plus, modules ESM.
+- Langage : TypeScript strict, Node 22.18 ou plus, modules ESM. Node exécute les `.ts` directement (type stripping), sans étape de build : syntaxe effaçable seulement (pas d'`enum`, pas de `namespace`, pas de propriétés de paramètre), imports avec l'extension `.ts`.
 - Agent : un seul, construit avec `@anthropic-ai/claude-agent-sdk`, version épinglée (`query()`, `mcpServers`, `canUseTool`). Pas de sous-agents. Vérifier les signatures dans `node_modules/@anthropic-ai/claude-agent-sdk/*.d.ts`, ne pas les deviner.
 - Outils de l'agent : aucun outil intégré de Claude Code (Bash, Read, Write, Edit, WebFetch, Agent...) ; seulement les outils MCP des connecteurs (`mcp__<connecteur>__*`).
 - Visibilité et autorisation sont deux choses : la liste d'outils dit ce que l'agent voit, `canUseTool` décide de chaque appel. Ne jamais utiliser `allowedTools` pour auto-approuver un outil MCP : tout appel passe par `canUseTool`.
 - Modèle : `sonnet` par défaut, `maxTurns` borné ; réglables dans la config. Authentification : celle du Claude Code installé sur la machine (ou `ANTHROPIC_API_KEY` si elle est dans l'environnement) ; epihub ne la lit ni ne la stocke.
 - Connecteurs : tous des serveurs MCP en processus séparés, lancés en stdio depuis la config. Le connecteur Teams aussi (`epihub-teams-mcp`, dans ce dépôt) : le processus de la CLI ne manipule jamais de jeton.
-- Bibliothèques autorisées : le SDK ci-dessus, `@modelcontextprotocol/sdk` (client MCP pour `doctor` et `brief`, serveur pour Teams), `zod`, `vitest`. Toute autre dépendance : demander avant.
+- Bibliothèques autorisées : le SDK ci-dessus, `@modelcontextprotocol/sdk` (client MCP pour `doctor` et `brief`, serveur pour Teams), `zod`, `vitest`, et en dev `typescript` (typecheck) et `@types/node`. Versions exactes épinglées. Toute autre dépendance : demander avant.
 - Configuration : `~/.config/epihub/config.json`, ou `--config <fichier>` qui a priorité. Format : `{ "version": 1, "connectors": { "<nom>": { "domain": "planning|intranet|crous|teams", "command": "...", "args": [], "cwd": "...", "env": ["NOM_DE_VARIABLE"] } } }`. Chemins relatifs au fichier de config. Rien de secret dedans. Chaque processus reçoit seulement `PATH`, `HOME` et les variables listées dans son `env`.
 - Données : rien d'écrit dans le dépôt à l'exécution ; pas de persistance de session du SDK sur disque si une option le permet (à vérifier dans les types).
 - Lancer l'app : `npx epihub <commande>` (ou `npm run dev -- <commande>`).
-- Lancer les tests : `npm test` (vitest, doit passer avant toute PR). Les tests n'appellent jamais de modèle ni de vrai service : le SDK est derrière une interface simulée, les connecteurs sont de faux serveurs MCP dans `test/fixtures/`.
+- Lancer les tests : `npm test` (vitest puis les tests du hook, doit passer avant toute PR). Les tests n'appellent jamais de modèle ni de vrai service : le SDK est derrière une interface simulée, les connecteurs sont de faux serveurs MCP dans `test/fixtures/`.
 
 ## Style
 
@@ -106,3 +106,4 @@ Ne pas les proposer sans qu'on le demande.
 - 11/12 : confirmation liée aux arguments exacts, refus hors terminal interactif, pas de relance d'une écriture incertaine (origine : relecture du cadrage, "que valide exactement le oui ?").
 - 11/12 : Teams en processus séparé, la CLI ne touche jamais un jeton (origine : relecture du cadrage, frontière du secret incohérente avec un serveur interne).
 - 11/12 : `brief` sans modèle : moins de données perso envoyées, sortie testable (origine : relecture du cadrage, données envoyées au modèle).
+- 11/12 : pas de `tsx` ni de build, Node 26 exécute le TypeScript ; CI GitHub Actions (`npm run typecheck` puis `npm test`) sur chaque PR (origine : mise en place du socle, une dépendance de moins).

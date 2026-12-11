@@ -4,7 +4,7 @@ import { dirname, resolve } from 'node:path';
 import { z } from 'zod';
 
 const connectorSchema = z.object({
-  domain: z.enum(['planning', 'intranet', 'crous', 'teams']),
+  domain: z.enum(['planning', 'intranet', 'crous', 'teams', 'style']),
   command: z.string().min(1),
   args: z.array(z.string()).default([]),
   cwd: z.string().optional(),
@@ -14,7 +14,7 @@ const connectorSchema = z.object({
 const configSchema = z.object({ version: z.literal(1), connectors: z.record(z.string().regex(/^[a-z][a-z0-9-]{0,31}$/), connectorSchema) }).strict();
 export type Connector = z.infer<typeof connectorSchema>;
 export type Config = z.infer<typeof configSchema>;
-export const defaultConfigPath = () => resolve(homedir(), '.config/epihub/config.json');
+export const defaultConfigPath = () => resolve(process.env.XDG_CONFIG_HOME || resolve(homedir(), '.config'), 'epihub/config.json');
 export async function loadConfig(path = defaultConfigPath()): Promise<Config> {
   return configSchema.parse(JSON.parse(await readFile(path, 'utf8')));
 }

@@ -33,7 +33,9 @@ export async function main(argv: string[]): Promise<number> {
     }
     try {
       const config = await loadConfig(path);
-      const results = await diagnose(config, configDirectory(path));
+      const testTimeout = process.env.EPIHUB_TEST_TIMEOUT_MS;
+      const timeout = testTimeout && /^[1-9][0-9]*$/.test(testTimeout) ? Number(testTimeout) : undefined;
+      const results = await diagnose(config, configDirectory(path), timeout && Number.isSafeInteger(timeout) ? timeout : undefined);
       for (const result of results) {
         const name = sanitize(result.name);
         if (result.error !== undefined) console.error(`${name} : erreur : ${result.error}`);

@@ -42,3 +42,24 @@ it('loads the default configuration path', async () => {
     expect((await loadConfig()).connectors).toEqual({});
   } finally { if (old === undefined) delete process.env.HOME; else process.env.HOME = old; await rm(dir, { recursive: true, force: true }); }
 });
+
+it('rejects invalid connector names and validates setEnv', async () => {
+  const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = await mkdtemp(join(tmpdir(), 'epihub-schema-'));
+  const path = join(dir, 'config.json');
+  try {
+    for (const name of ['z__x', '10', 'A', 'a b']) {
+      await writeFile(path, JSON.stringify({ version: 1, connectors: { [name]: { domain: 'teams', command: 'node' } } }));
+      await expect(loadConfig(path)).rejects.toThrow();
+    }
+    for (const setEnv of [{ PATH: 'x' }, { HOME: 'x' }, { lower: 'x' }, { OK: 'x'.repeat(1025) }]) {
+      await writeFile(path, JSON.stringify({ version: 1, connectors: { valid: { domain: 'teams', command: 'node', setEnv } } }));
+      await expect(loadConfig(path)).rejects.toThrow();
+    }
+    await writeFile(path, JSON.stringify({ version: 1, connectors: { valid: { domain: 'teams', command: 'node', env: ['EXTRA'], setEnv: { EXTRA: 'constant' } } } }));
+    const { launchSpec } = await import('../src/config.ts');
+    expect(launchSpec((await loadConfig(path)).connectors.valid!, dir, { EXTRA: 'old' }).env.EXTRA).toBe('constant');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});

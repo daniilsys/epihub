@@ -4,7 +4,7 @@ import { dirname, resolve } from 'node:path';
 import { z } from 'zod';
 
 const connectorSchema = z.object({
-  domain: z.enum(['planning', 'intranet', 'crous', 'teams']),
+  domain: z.enum(['planning', 'intranet', 'crous', 'teams', 'style']),
   command: z.string().min(1),
   args: z.array(z.string()).default([]),
   cwd: z.string().optional(),

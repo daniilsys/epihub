@@ -25,7 +25,7 @@ const configSchema = z.object({
 }).strict();
 export type Connector = z.infer<typeof connectorSchema>;
 export type Config = z.infer<typeof configSchema>;
-export const defaultConfigPath = () => resolve(homedir(), '.config/epihub/config.json');
+export const defaultConfigPath = () => resolve(process.env.XDG_CONFIG_HOME || resolve(homedir(), '.config'), 'epihub/config.json');
 export async function loadConfig(path = defaultConfigPath()): Promise<Config> {
   return configSchema.parse(JSON.parse(await readFile(path, 'utf8')));
 }
